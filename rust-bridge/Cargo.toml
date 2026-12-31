@@ -1,0 +1,38 @@
+[workspace]
+
+[package]
+name = "whatnext-android"
+version = "0.3.1"
+edition = "2021"
+license = "MIT"
+description = "JNI bridge exposing WhatNext's native Rust core and WhatsApp backend to the Android app."
+
+[lib]
+name = "whatnext_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+core = { path = "vendor/core" }
+backend = { path = "vendor/backend", features = ["whatsapp"] }
+# Bundle standard SQLite3 from C so diesel + whatsapp-rust compile cleanly
+# on Android via NDK clang without OpenSSL/SQLCipher system dependencies.
+# Android File-Based Encryption (FBE) protects app-private storage at rest.
+libsqlite3-sys = { version = "0.30", features = ["bundled"] }
+jni = "0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+hex = "0.4"
+log = "0.4"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.14"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[patch."https://github.com/oxidezap/whatsapp-rust"]
+whatsapp-rust = { path = "C:/AndroidToolchain/whatsapp-rust-src/whatsapp-rust-f326af669b36263a23ecbf682ab64580098b1faa" }

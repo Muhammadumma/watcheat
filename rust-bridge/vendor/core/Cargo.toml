@@ -1,0 +1,44 @@
+[package]
+name = "core"
+version = "0.3.1"
+publish = false
+description = "P Life core: data models, theme tokens, credentials, update checks, demo data."
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+authors = ["Muhammadumma"]
+repository = "https://github.com/Muhammadumma/whatchat-2"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[features]
+default = []
+keyring-store = ["dep:keyring"]
+perf-bench = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+getrandom = "0.3"
+unicode-bidi = "0.3"
+idna = "1"
+ring = "0.17"
+base64 = "0.22"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", optional = true, features = ["linux-native-sync-persistent", "crypto-rust", "vendored"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", optional = true, features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", optional = true, features = ["windows-native"] }
+
+[target.'cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))'.dependencies]
+keyring = { version = "3", optional = true }
+
+[dev-dependencies]
+proptest = "1"

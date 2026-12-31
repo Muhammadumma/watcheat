@@ -1,0 +1,18 @@
+# Local Android & Gradle build outputs
+local.properties
+.gradle/
+build/
+app/build/
+
+# Rust bridge build outputs & machine-local linker config
+rust-bridge/target/
+rust-bridge/.cargo/config.toml
+app/src/main/jniLibs/
+
+# Built APK / AAB binaries
+*.apk
+*.aab
+
+# Kotlin caches & nested unrelated repo
+.kotlin/
+whatchat/
