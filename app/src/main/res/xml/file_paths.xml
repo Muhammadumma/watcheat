@@ -2,6 +2,10 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <cache-path name="camera_cache" path="camera/" />
     <cache-path name="media_cache" path="media/" />
+    <cache-path name="studio_cache" path="studio_tmp/" />
     <files-path name="downloads" path="downloads/" />
+    <files-path name="status_media" path="status_media/" />
+    <files-path name="studio_exports" path="studio_exports/" />
+    <files-path name="vault_temp" path="vault_temp/" />
     <files-path name="bug_reports" path="bug-reports/" />
 </paths>

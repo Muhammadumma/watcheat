@@ -56,7 +56,13 @@ class ArchiveDb(context: Context, slot: String) :
                 disappearing_secs INTEGER NOT NULL DEFAULT 0,
                 parent_jid TEXT,
                 is_parent INTEGER NOT NULL DEFAULT 0,
-                draft TEXT NOT NULL DEFAULT ''
+                draft TEXT NOT NULL DEFAULT '',
+                saved_contact_name TEXT,
+                push_name TEXT,
+                business_name TEXT,
+                custom_display_name TEXT,
+                phone_number TEXT,
+                last_seen INTEGER
             )
             """.trimIndent(),
         )
@@ -139,6 +145,29 @@ class ArchiveDb(context: Context, slot: String) :
             )
             """.trimIndent(),
         )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS statuses (
+                id TEXT PRIMARY KEY,
+                author_jid TEXT NOT NULL,
+                author_name TEXT NOT NULL,
+                body TEXT NOT NULL DEFAULT '',
+                timestamp INTEGER NOT NULL DEFAULT 0,
+                from_me INTEGER NOT NULL DEFAULT 0,
+                is_video INTEGER NOT NULL DEFAULT 0,
+                is_photo INTEGER NOT NULL DEFAULT 0,
+                thumbnail_b64 TEXT,
+                local_path TEXT,
+                mime_type TEXT,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                background_argb INTEGER,
+                font_style INTEGER NOT NULL DEFAULT 0,
+                seen INTEGER NOT NULL DEFAULT 0,
+                muted INTEGER NOT NULL DEFAULT 0,
+                source_kind TEXT NOT NULL DEFAULT 'CONNECTED_WHATSAPP'
+            )
+            """.trimIndent(),
+        )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -156,6 +185,37 @@ class ArchiveDb(context: Context, slot: String) :
                     missed INTEGER NOT NULL DEFAULT 0,
                     duration_secs INTEGER NOT NULL DEFAULT 0,
                     started_at INTEGER NOT NULL DEFAULT 0
+                )
+                """.trimIndent(),
+            )
+        }
+        if (oldVersion < 3) {
+            runCatching { db.execSQL("ALTER TABLE chats ADD COLUMN saved_contact_name TEXT") }
+            runCatching { db.execSQL("ALTER TABLE chats ADD COLUMN push_name TEXT") }
+            runCatching { db.execSQL("ALTER TABLE chats ADD COLUMN business_name TEXT") }
+            runCatching { db.execSQL("ALTER TABLE chats ADD COLUMN custom_display_name TEXT") }
+            runCatching { db.execSQL("ALTER TABLE chats ADD COLUMN phone_number TEXT") }
+            runCatching { db.execSQL("ALTER TABLE chats ADD COLUMN last_seen INTEGER") }
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS statuses (
+                    id TEXT PRIMARY KEY,
+                    author_jid TEXT NOT NULL,
+                    author_name TEXT NOT NULL,
+                    body TEXT NOT NULL DEFAULT '',
+                    timestamp INTEGER NOT NULL DEFAULT 0,
+                    from_me INTEGER NOT NULL DEFAULT 0,
+                    is_video INTEGER NOT NULL DEFAULT 0,
+                    is_photo INTEGER NOT NULL DEFAULT 0,
+                    thumbnail_b64 TEXT,
+                    local_path TEXT,
+                    mime_type TEXT,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    background_argb INTEGER,
+                    font_style INTEGER NOT NULL DEFAULT 0,
+                    seen INTEGER NOT NULL DEFAULT 0,
+                    muted INTEGER NOT NULL DEFAULT 0,
+                    source_kind TEXT NOT NULL DEFAULT 'CONNECTED_WHATSAPP'
                 )
                 """.trimIndent(),
             )
@@ -204,6 +264,12 @@ class ArchiveDb(context: Context, slot: String) :
             put("parent_jid", c.parentJid)
             put("is_parent", if (c.isParent) 1 else 0)
             put("draft", c.draft)
+            put("saved_contact_name", c.savedContactName)
+            put("push_name", c.pushName)
+            put("business_name", c.businessName)
+            put("custom_display_name", c.customDisplayName)
+            put("phone_number", c.phoneNumber)
+            put("last_seen", c.lastSeen)
         }
         writableDatabase.insertWithOnConflict("chats", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -218,6 +284,12 @@ class ArchiveDb(context: Context, slot: String) :
         val out = mutableListOf<Chat>()
         readableDatabase.rawQuery("SELECT * FROM chats ORDER BY pinned DESC, timestamp DESC", null).use { cur ->
             val photoCol = cur.getColumnIndex("photo_b64")
+            val savedNameCol = cur.getColumnIndex("saved_contact_name")
+            val pushNameCol = cur.getColumnIndex("push_name")
+            val bizNameCol = cur.getColumnIndex("business_name")
+            val customNameCol = cur.getColumnIndex("custom_display_name")
+            val phoneCol = cur.getColumnIndex("phone_number")
+            val lastSeenCol = cur.getColumnIndex("last_seen")
             while (cur.moveToNext()) {
                 val jid = cur.getString(cur.getColumnIndexOrThrow("jid"))
                 out += Chat(
@@ -251,6 +323,12 @@ class ArchiveDb(context: Context, slot: String) :
                     isParent = cur.getInt(cur.getColumnIndexOrThrow("is_parent")) != 0,
                     labelIds = labelMap[jid]?.toSet() ?: emptySet(),
                     draft = cur.getString(cur.getColumnIndexOrThrow("draft")),
+                    savedContactName = if (savedNameCol >= 0 && !cur.isNull(savedNameCol)) cur.getString(savedNameCol) else null,
+                    pushName = if (pushNameCol >= 0 && !cur.isNull(pushNameCol)) cur.getString(pushNameCol) else null,
+                    businessName = if (bizNameCol >= 0 && !cur.isNull(bizNameCol)) cur.getString(bizNameCol) else null,
+                    customDisplayName = if (customNameCol >= 0 && !cur.isNull(customNameCol)) cur.getString(customNameCol) else null,
+                    phoneNumber = if (phoneCol >= 0 && !cur.isNull(phoneCol)) cur.getString(phoneCol) else null,
+                    lastSeen = if (lastSeenCol >= 0 && !cur.isNull(lastSeenCol)) cur.getLong(lastSeenCol) else null,
                 )
             }
         }
@@ -463,6 +541,79 @@ class ArchiveDb(context: Context, slot: String) :
 
     fun deleteQuickReply(id: String) {
         writableDatabase.delete("quick_replies", "id = ?", arrayOf(id))
+    }
+
+    fun upsertStatus(s: StatusPost) {
+        val cv = ContentValues().apply {
+            put("id", s.id)
+            put("author_jid", s.authorJid)
+            put("author_name", s.authorName)
+            put("body", s.body)
+            put("timestamp", s.timestamp)
+            put("from_me", if (s.fromMe) 1 else 0)
+            put("is_video", if (s.isVideo) 1 else 0)
+            put("is_photo", if (s.isPhoto) 1 else 0)
+            put("thumbnail_b64", s.thumbnailB64)
+            put("local_path", s.localPath)
+            put("mime_type", s.mimeType)
+            put("duration_ms", s.durationMs)
+            put("background_argb", s.backgroundArgb)
+            put("font_style", s.fontStyle)
+            put("seen", if (s.seen) 1 else 0)
+            put("muted", if (s.muted) 1 else 0)
+            put("source_kind", s.sourceKind.name)
+        }
+        writableDatabase.insertWithOnConflict("statuses", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun deleteStatus(id: String) {
+        writableDatabase.delete("statuses", "id = ?", arrayOf(id))
+    }
+
+    fun markStatusSeen(id: String) {
+        val cv = ContentValues().apply { put("seen", 1) }
+        writableDatabase.update("statuses", cv, "id = ?", arrayOf(id))
+    }
+
+    fun updateStatusLocalPath(id: String, localPath: String, mimeType: String? = null) {
+        val cv = ContentValues().apply {
+            put("local_path", localPath)
+            if (mimeType != null) put("mime_type", mimeType)
+        }
+        writableDatabase.update("statuses", cv, "id = ?", arrayOf(id))
+    }
+
+    fun loadStatuses(): List<StatusPost> {
+        val out = mutableListOf<StatusPost>()
+        readableDatabase.rawQuery("SELECT * FROM statuses ORDER BY timestamp DESC", null).use { cur ->
+            val srcCol = cur.getColumnIndex("source_kind")
+            val mimeCol = cur.getColumnIndex("mime_type")
+            val durCol = cur.getColumnIndex("duration_ms")
+            while (cur.moveToNext()) {
+                out += StatusPost(
+                    id = cur.getString(cur.getColumnIndexOrThrow("id")),
+                    authorJid = cur.getString(cur.getColumnIndexOrThrow("author_jid")),
+                    authorName = cur.getString(cur.getColumnIndexOrThrow("author_name")),
+                    body = cur.getString(cur.getColumnIndexOrThrow("body")),
+                    timestamp = cur.getLong(cur.getColumnIndexOrThrow("timestamp")),
+                    fromMe = cur.getInt(cur.getColumnIndexOrThrow("from_me")) != 0,
+                    isVideo = cur.getInt(cur.getColumnIndexOrThrow("is_video")) != 0,
+                    isPhoto = cur.getInt(cur.getColumnIndexOrThrow("is_photo")) != 0,
+                    thumbnailB64 = cur.getColumnIndexOrThrow("thumbnail_b64").let { if (cur.isNull(it)) null else cur.getString(it) },
+                    localPath = cur.getColumnIndexOrThrow("local_path").let { if (cur.isNull(it)) null else cur.getString(it) },
+                    mimeType = if (mimeCol >= 0 && !cur.isNull(mimeCol)) cur.getString(mimeCol) else null,
+                    durationMs = if (durCol >= 0 && !cur.isNull(durCol)) cur.getLong(durCol) else 0L,
+                    backgroundArgb = cur.getColumnIndexOrThrow("background_argb").let { if (cur.isNull(it)) null else cur.getLong(it) },
+                    fontStyle = cur.getInt(cur.getColumnIndexOrThrow("font_style")),
+                    seen = cur.getInt(cur.getColumnIndexOrThrow("seen")) != 0,
+                    muted = cur.getInt(cur.getColumnIndexOrThrow("muted")) != 0,
+                    sourceKind = if (srcCol >= 0 && !cur.isNull(srcCol)) {
+                        runCatching { StatusSourceKind.valueOf(cur.getString(srcCol)) }.getOrDefault(StatusSourceKind.CONNECTED_WHATSAPP)
+                    } else StatusSourceKind.CONNECTED_WHATSAPP,
+                )
+            }
+        }
+        return out
     }
 
     fun loadQuickReplies(): List<QuickReply> {
@@ -747,6 +898,6 @@ class ArchiveDb(context: Context, slot: String) :
     }.getOrDefault(MessageContent.Text)
 
     companion object {
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
     }
 }

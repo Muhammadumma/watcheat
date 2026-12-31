@@ -286,6 +286,7 @@ class WhatNextRepository(private val context: Context) {
         val cachedCalls = runCatching { archiveDb.loadCalls() }.getOrDefault(emptyList())
         val cachedLabels = runCatching { archiveDb.loadLabels() }.getOrDefault(emptyList())
         val cachedQuickReplies = runCatching { archiveDb.loadQuickReplies() }.getOrDefault(emptyList())
+        val cachedStatuses = runCatching { archiveDb.loadStatuses() }.getOrDefault(emptyList())
         val initial = when {
             regAccount != null && !savedLiveSession -> {
                 val (phone, name, about) = regAccount
@@ -315,6 +316,7 @@ class WhatNextRepository(private val context: Context) {
                     ownProfile = OwnProfileState(name = name, jid = selfJid, about = about),
                     chats = chats,
                     messagesByChat = cachedMsgs,
+                    statuses = cachedStatuses,
                     calls = cachedCalls,
                     labels = cachedLabels,
                     quickReplies = cachedQuickReplies,
@@ -333,6 +335,7 @@ class WhatNextRepository(private val context: Context) {
                 settings = effectiveSettings,
                 chats = cachedChats,
                 messagesByChat = cachedMsgs,
+                statuses = cachedStatuses,
                 calls = cachedCalls,
                 labels = cachedLabels,
                 quickReplies = cachedQuickReplies,
@@ -348,6 +351,7 @@ class WhatNextRepository(private val context: Context) {
                 settings = effectiveSettings,
                 chats = cachedChats,
                 messagesByChat = cachedMsgs,
+                statuses = cachedStatuses,
                 calls = cachedCalls,
                 labels = cachedLabels,
                 quickReplies = cachedQuickReplies,
@@ -694,10 +698,66 @@ class WhatNextRepository(private val context: Context) {
         return ok
     }
 
-    fun lockAppNow() {
-        if (_state.value.hasAppLockPin) {
+    fun unlockAppWithBiometric() {
+        _state.update { it.copy(isAppLocked = false) }
+    }
+
+    fun onAppBackgrounded() {
+        settingsStore.setLastBackgroundMs(System.currentTimeMillis())
+    }
+
+    fun checkAutoLockOnResume() {
+        val st = _state.value
+        if (!st.hasAppLockPin && !st.settings.biometricLockEnabled) return
+        val timeoutSecs = st.settings.autoLockTimeoutSecs
+        if (timeoutSecs == 0) return
+        val bgAt = settingsStore.getLastBackgroundMs()
+        if (bgAt == 0L) return
+        val elapsedMs = System.currentTimeMillis() - bgAt
+        if (timeoutSecs < 0 || elapsedMs >= timeoutSecs * 1000L) {
             _state.update { it.copy(isAppLocked = true) }
         }
+    }
+
+    fun lockAppNow() {
+        if (_state.value.hasAppLockPin || _state.value.settings.biometricLockEnabled) {
+            _state.update { it.copy(isAppLocked = true) }
+        }
+    }
+
+    fun setCustomContactName(chatJid: String, customName: String?) {
+        val clean = customName?.trim()?.ifBlank { null }
+        var updated: Chat? = null
+        _state.update { st ->
+            val next = st.chats.map { c ->
+                if (c.jid == chatJid) c.copy(customDisplayName = clean).also { updated = it } else c
+            }
+            st.copy(chats = next)
+        }
+        updated?.let { if (!_state.value.isDemo) runCatching { archiveDb.upsertChat(it) } }
+        showToast(if (clean != null) "Custom display name saved" else "Custom display name cleared")
+    }
+
+    fun setWhatsAppPrivacy(category: String, value: String) {
+        updateSettings { s ->
+            when (category) {
+                "last" -> s.copy(privacyLastSeen = value)
+                "online" -> s.copy(privacyOnline = value)
+                "profile" -> s.copy(privacyProfilePhoto = value)
+                "status" -> s.copy(privacyAbout = value)
+                "groupadd" -> s.copy(privacyGroups = value)
+                "calladd" -> s.copy(privacyCalls = value)
+                "readreceipts" -> s.copy(readReceipts = value != "none")
+                else -> s
+            }
+        }
+        sendCommand(JSONObject().put("type", "SetPrivacy").put("category", category).put("value", value))
+        showToast("Privacy preference sent to WhatsApp")
+    }
+
+    fun setBroadcastOwnPresence(enabled: Boolean) {
+        updateSettings { it.copy(broadcastOwnPresence = enabled) }
+        sendCommand(JSONObject().put("type", "SetOwnPresence").put("available", enabled))
     }
 
     fun setAppLockPin(pin: String?) {
@@ -1314,25 +1374,132 @@ class WhatNextRepository(private val context: Context) {
     // ------------------------------------------------------------------
     // Status, Channels, Communities, Calls, Business, Labels
     // ------------------------------------------------------------------
+    private fun statusRecipients(): JSONArray {
+        val set = LinkedHashSet<String>()
+        _state.value.savedContacts.forEach { (jid, _) ->
+            if (jid.endsWith("@s.whatsapp.net") || jid.endsWith("@lid")) set += jid
+        }
+        _state.value.chats.forEach { c ->
+            if (c.kind == ChatKind.DM && !c.metaAi && !c.own && (c.jid.endsWith("@s.whatsapp.net") || c.jid.endsWith("@lid"))) {
+                set += c.jid
+            }
+        }
+        val selfJid = _state.value.ownProfile.jid
+        if (set.isEmpty() && selfJid.isNotBlank()) set += selfJid
+        return JSONArray(set.toList())
+    }
+
     fun postTextStatus(text: String, bgArgb: Long, fontStyle: Int) {
         if (text.isBlank()) return
+        val recipients = statusRecipients()
+        val privacyWire = when (_state.value.settings.statusAudienceMode) {
+            StatusAudienceMode.CONTACTS -> "contacts"
+            StatusAudienceMode.EXCEPT -> "blacklist"
+            StatusAudienceMode.SHARE_WITH, StatusAudienceMode.CLOSE_FRIENDS -> "whitelist"
+        }
         val post = StatusPost(
             id = FormatUtils.mintMessageId(),
-            authorJid = "me",
+            authorJid = _state.value.ownProfile.jid.ifBlank { "me" },
             authorName = "My status",
             body = text.trim(),
             timestamp = System.currentTimeMillis() / 1000L,
             fromMe = true,
             backgroundArgb = bgArgb,
             fontStyle = fontStyle,
+            sourceKind = StatusSourceKind.CONNECTED_WHATSAPP,
         )
         _state.update { it.copy(statuses = listOf(post) + it.statuses) }
-        sendCommand(JSONObject().put("type", "PostTextStatus").put("text", text.trim()).put("background_argb", bgArgb.toInt()).put("font", fontStyle))
-        showToast("Status posted")
+        if (!_state.value.isDemo) runCatching { archiveDb.upsertStatus(post) }
+        if (recipients.length() == 0 && !_state.value.isDemo) {
+            showToast("Sync your contacts first so WhatsApp has an audience for this status")
+            return
+        }
+        sendCommand(
+            JSONObject()
+                .put("type", "PostTextStatus")
+                .put("text", text.trim())
+                .put("recipients", recipients)
+                .put("privacy", privacyWire)
+                .put("background_argb", bgArgb.toInt())
+                .put("font", fontStyle),
+        )
+        showToast("Status queued")
+    }
+
+    fun postMediaStatus(kind: MediaKind, data: ByteArray, mime: String, caption: String, localPath: String? = null, seconds: Int = 0) {
+        if (data.isEmpty()) {
+            showToast("Selected media is empty")
+            return
+        }
+        val recipients = statusRecipients()
+        val privacyWire = when (_state.value.settings.statusAudienceMode) {
+            StatusAudienceMode.CONTACTS -> "contacts"
+            StatusAudienceMode.EXCEPT -> "blacklist"
+            StatusAudienceMode.SHARE_WITH, StatusAudienceMode.CLOSE_FRIENDS -> "whitelist"
+        }
+        val post = StatusPost(
+            id = FormatUtils.mintMessageId(),
+            authorJid = _state.value.ownProfile.jid.ifBlank { "me" },
+            authorName = "My status",
+            body = caption.trim(),
+            timestamp = System.currentTimeMillis() / 1000L,
+            fromMe = true,
+            isPhoto = kind == MediaKind.PHOTO,
+            isVideo = kind == MediaKind.VIDEO,
+            localPath = localPath,
+            mimeType = mime,
+            durationMs = seconds * 1000L,
+            sourceKind = StatusSourceKind.CONNECTED_WHATSAPP,
+        )
+        _state.update { it.copy(statuses = listOf(post) + it.statuses) }
+        if (!_state.value.isDemo) runCatching { archiveDb.upsertStatus(post) }
+        if (recipients.length() == 0 && !_state.value.isDemo) {
+            showToast("Sync your contacts first before posting a WhatsApp status")
+            return
+        }
+        sendCommand(
+            JSONObject()
+                .put("type", "PostMediaStatus")
+                .put("kind", if (kind == MediaKind.VIDEO) "Video" else "Photo")
+                .put("data", Base64.encodeToString(data, Base64.NO_WRAP))
+                .put("mime", mime)
+                .put("caption", caption.trim())
+                .put("seconds", seconds)
+                .put("recipients", recipients)
+                .put("privacy", privacyWire),
+        )
+        showToast("Uploading status to WhatsApp…")
+    }
+
+    fun requestStatusMedia(status: StatusPost) {
+        if (_state.value.isDemo || sessionId == 0L || status.sourceKind != StatusSourceKind.CONNECTED_WHATSAPP) return
+        if (!status.isPhoto && !status.isVideo) return
+        if (!status.localPath.isNullOrBlank() && File(status.localPath).exists()) return
+        _state.update { st ->
+            st.copy(statuses = st.statuses.map { if (it.id == status.id) it.copy(mediaLoading = true) else it })
+        }
+        val refs = mediaRefsByMessage[STATUS_BROADCAST_JID to status.id]
+        if (status.isVideo) {
+            val cmd = JSONObject()
+                .put("type", "FetchVideo")
+                .put("chat_jid", STATUS_BROADCAST_JID)
+                .put("message_id", status.id)
+                .put("view_once", false)
+            refs?.optJSONObject("video_ref")?.let { cmd.put("video_ref", it) }
+            sendCommand(cmd)
+        } else {
+            val cmd = JSONObject()
+                .put("type", "FetchPhoto")
+                .put("chat_jid", STATUS_BROADCAST_JID)
+                .put("message_id", status.id)
+            refs?.optJSONObject("photo_ref")?.let { cmd.put("photo_ref", it) }
+            sendCommand(cmd)
+        }
     }
 
     fun markStatusSeen(statusId: String) {
         _state.update { st -> st.copy(statuses = st.statuses.map { if (it.id == statusId) it.copy(seen = true) else it }) }
+        if (!_state.value.isDemo) runCatching { archiveDb.markStatusSeen(statusId) }
     }
 
     fun toggleStatusHeart(statusId: String) {
@@ -1687,15 +1854,24 @@ class WhatNextRepository(private val context: Context) {
     }
 
     fun toggleStatusMute(authorJid: String) {
+        var nextMuted = false
         _state.update { st ->
             val cur = st.statuses.firstOrNull { it.authorJid == authorJid }?.muted ?: false
-            st.copy(statuses = st.statuses.map { if (it.authorJid == authorJid) it.copy(muted = !cur) else it })
+            nextMuted = !cur
+            st.copy(statuses = st.statuses.map { if (it.authorJid == authorJid) it.copy(muted = nextMuted) else it })
         }
+        sendCommand(
+            JSONObject()
+                .put("type", "SetStatusMute")
+                .put("author_jid", authorJid)
+                .put("muted", nextMuted),
+        )
     }
 
     fun deleteStatus(statusId: String) {
         _state.update { st -> st.copy(statuses = st.statuses.filterNot { it.id == statusId }) }
-        sendCommand(JSONObject().put("type", "DeleteStatus").put("message_id", statusId).put("recipients", JSONArray()))
+        if (!_state.value.isDemo) runCatching { archiveDb.deleteStatus(statusId) }
+        sendCommand(JSONObject().put("type", "DeleteStatus").put("message_id", statusId).put("recipients", statusRecipients()))
     }
 
     fun addRecentSearch(query: String) {
@@ -1812,6 +1988,8 @@ class WhatNextRepository(private val context: Context) {
                     }
                     result.deletedQuickReplies.forEach { archiveDb.deleteQuickReply(it) }
                     result.dirtyQuickReplies.forEach { archiveDb.upsertQuickReply(it) }
+                    result.deletedStatuses.forEach { archiveDb.deleteStatus(it) }
+                    result.dirtyStatuses.forEach { archiveDb.upsertStatus(it) }
                 }
             }.onFailure {
                 recordBug("archive", "batch_tx", it.message ?: "sqlite batch error", BugSeverity.WARNING)
@@ -1891,6 +2069,8 @@ class WhatNextRepository(private val context: Context) {
         val replacedLabels: Pair<List<ChatLabel>, List<Pair<String, String>>>? = null,
         val dirtyQuickReplies: List<QuickReply> = emptyList(),
         val deletedQuickReplies: Set<String> = emptySet(),
+        val dirtyStatuses: List<StatusPost> = emptyList(),
+        val deletedStatuses: Set<String> = emptySet(),
         val mediaRefs: Map<Pair<String, String>, JSONObject> = emptyMap(),
         val settingsChanged: Boolean = false,
         val syncActivitySeen: Boolean = false,
@@ -1909,12 +2089,15 @@ class WhatNextRepository(private val context: Context) {
             get() = dirtyChats.isNotEmpty() || deletedChats.isNotEmpty() || clearedChats.isNotEmpty() ||
                 dirtyMessages.isNotEmpty() || deletedMessages.isNotEmpty() || dirtyCalls.isNotEmpty() ||
                 dirtyLabels.isNotEmpty() || deletedLabels.isNotEmpty() || dirtyChatLabels.isNotEmpty() ||
-                replacedLabels != null || dirtyQuickReplies.isNotEmpty() || deletedQuickReplies.isNotEmpty()
+                replacedLabels != null || dirtyQuickReplies.isNotEmpty() || deletedQuickReplies.isNotEmpty() ||
+                dirtyStatuses.isNotEmpty() || deletedStatuses.isNotEmpty()
     }
 
     internal data class BatchBug(val subsystem: String, val operation: String, val message: String, val severity: BugSeverity)
 
     companion object {
+        const val STATUS_BROADCAST_JID = "status@broadcast"
+
         internal fun isRawTitle(title: String, jid: String): Boolean {
             val t = title.trim()
             if (t.isEmpty()) return true
@@ -1999,6 +2182,8 @@ class WhatNextRepository(private val context: Context) {
             var replacedLabels: Pair<List<ChatLabel>, List<Pair<String, String>>>? = null
             val dirtyQuickReplies = ArrayList<QuickReply>()
             val deletedQuickReplies = LinkedHashSet<String>()
+            val dirtyStatuses = ArrayList<StatusPost>()
+            val deletedStatuses = LinkedHashSet<String>()
             val mediaRefs = HashMap<Pair<String, String>, JSONObject>()
 
             var settingsChanged = false
@@ -2040,7 +2225,21 @@ class WhatNextRepository(private val context: Context) {
                 return if (user.all { it.isDigit() } && user.isNotEmpty()) "+$user" else user
             }
 
-            fun upsertMediaLocalPath(chatJid: String, msgId: String, localPath: String) {
+            fun upsertMediaLocalPath(chatJid: String, msgId: String, localPath: String, mimeType: String? = null) {
+                if (chatJid == STATUS_BROADCAST_JID) {
+                    val sIdx = statusesList.indexOfFirst { it.id == msgId }
+                    if (sIdx >= 0) {
+                        val updated = statusesList[sIdx].copy(
+                            localPath = localPath,
+                            mimeType = mimeType ?: statusesList[sIdx].mimeType,
+                            mediaLoading = false,
+                        )
+                        statusesList[sIdx] = updated
+                        dirtyStatuses += updated
+                        statusesChanged = true
+                    }
+                    return
+                }
                 val list = getMsgs(chatJid)
                 val idx = list.indexOfFirst { it.id == msgId }
                 if (idx >= 0) {
@@ -2213,6 +2412,7 @@ class WhatNextRepository(private val context: Context) {
                                 val incomingTs = c.optLong("timestamp")
                                 val incomingUnread = c.optInt("unread")
                                 val unreadReported = c.optBoolean("unread_reported")
+                                val phoneDigits = jid.substringBefore('@').takeIf { it.all(Char::isDigit) && it.isNotEmpty() }
                                 val newChat = Chat(
                                     jid = jid,
                                     title = if (existing != null && !isRawTitle(existing.title, jid) && isRawTitle(incomingTitle, jid)) existing.title else incomingTitle,
@@ -2232,6 +2432,13 @@ class WhatNextRepository(private val context: Context) {
                                     favorite = existing?.favorite ?: false,
                                     blocked = existing?.blocked ?: false,
                                     saved = existing?.saved ?: false,
+                                    online = existing?.online ?: false,
+                                    lastSeen = existing?.lastSeen,
+                                    savedContactName = existing?.savedContactName,
+                                    pushName = existing?.pushName ?: incomingTitle.takeIf { !isRawTitle(it, jid) && kind == ChatKind.DM },
+                                    businessName = existing?.businessName,
+                                    customDisplayName = existing?.customDisplayName,
+                                    phoneNumber = existing?.phoneNumber ?: phoneDigits?.let { "+$it" },
                                     about = existing?.about,
                                     username = existing?.username,
                                     photoB64 = existing?.photoB64,
@@ -2279,7 +2486,11 @@ class WhatNextRepository(private val context: Context) {
                             }
                             nameMap.forEach { (jid, resolved) ->
                                 updateChatLocal(jid, persist = true) { c ->
-                                    if (isRawTitle(c.title, jid)) c.copy(title = resolved, saved = true) else c.copy(saved = true)
+                                    c.copy(
+                                        savedContactName = resolved,
+                                        title = if (isRawTitle(c.title, jid)) resolved else c.title,
+                                        saved = true,
+                                    )
                                 }
                             }
                             st = st.copy(savedContacts = list)
@@ -2312,11 +2523,15 @@ class WhatNextRepository(private val context: Context) {
                                 val username = info.optString("username").ifBlank { null }
                                 val verifiedName = info.optString("verified_name").ifBlank { null }
                                 val isBiz = info.optBoolean("is_business")
+                                val pnJid = info.optString("pn_jid").ifBlank { null }
+                                val phoneDigits = pnJid?.substringBefore('@')?.takeIf { it.all(Char::isDigit) && it.isNotEmpty() }
                                 updateChatLocal(jid, persist = true) { c ->
                                     c.copy(
                                         about = about ?: c.about,
                                         username = username ?: c.username,
                                         verified = c.verified || isBiz || verifiedName != null,
+                                        businessName = verifiedName ?: c.businessName,
+                                        phoneNumber = phoneDigits?.let { "+$it" } ?: c.phoneNumber,
                                         title = if (verifiedName != null && isRawTitle(c.title, jid)) verifiedName else c.title,
                                     )
                                 }
@@ -2434,7 +2649,10 @@ class WhatNextRepository(private val context: Context) {
                             val name = ev.optString("name").trim()
                             if (jid.isNotBlank() && name.isNotBlank()) {
                                 updateChatLocal(jid, persist = true) { c ->
-                                    if (isRawTitle(c.title, jid)) c.copy(title = name) else c
+                                    c.copy(
+                                        pushName = c.pushName ?: name,
+                                        title = if (isRawTitle(c.title, jid)) name else c.title,
+                                    )
                                 }
                             }
                         }
@@ -2487,16 +2705,16 @@ class WhatNextRepository(private val context: Context) {
                             }
                         }
                         "PhotoBytes" -> saveMediaBytes(mediaCacheDir, ev.optString("chat_jid"), ev.optString("message_id"), "jpg", ev.optString("bytes"))?.let {
-                            upsertMediaLocalPath(ev.optString("chat_jid"), ev.optString("message_id"), it)
+                            upsertMediaLocalPath(ev.optString("chat_jid"), ev.optString("message_id"), it, "image/jpeg")
                         }
                         "VoiceBytes" -> saveMediaBytes(mediaCacheDir, ev.optString("chat_jid"), ev.optString("message_id"), "ogg", ev.optString("bytes"))?.let {
-                            upsertMediaLocalPath(ev.optString("chat_jid"), ev.optString("message_id"), it)
+                            upsertMediaLocalPath(ev.optString("chat_jid"), ev.optString("message_id"), it, "audio/ogg")
                         }
                         "VideoBytes" -> saveMediaBytes(mediaCacheDir, ev.optString("chat_jid"), ev.optString("message_id"), "mp4", ev.optString("bytes"))?.let {
-                            upsertMediaLocalPath(ev.optString("chat_jid"), ev.optString("message_id"), it)
+                            upsertMediaLocalPath(ev.optString("chat_jid"), ev.optString("message_id"), it, "video/mp4")
                         }
                         "StickerBytes" -> saveMediaBytes(mediaCacheDir, ev.optString("chat_jid"), ev.optString("message_id"), "webp", ev.optString("bytes"))?.let {
-                            upsertMediaLocalPath(ev.optString("chat_jid"), ev.optString("message_id"), it)
+                            upsertMediaLocalPath(ev.optString("chat_jid"), ev.optString("message_id"), it, "image/webp")
                         }
                         "VideoPosterBytes" -> {
                             val chatJid = ev.optString("chat_jid")
@@ -2777,7 +2995,14 @@ class WhatNextRepository(private val context: Context) {
                         "PresenceReceived" -> {
                             val chatJid = ev.optString("chat_jid")
                             val online = ev.optBoolean("online")
-                            updateChatLocal(chatJid) { it.copy(online = online, subtitle = if (online) "online" else it.subtitle) }
+                            val lastSeenVal = if (ev.isNull("last_seen")) null else ev.optLong("last_seen").takeIf { it > 0L }
+                            updateChatLocal(chatJid, persist = lastSeenVal != null) {
+                                it.copy(
+                                    online = online,
+                                    lastSeen = lastSeenVal ?: it.lastSeen,
+                                    subtitle = if (online) "online" else it.subtitle,
+                                )
+                            }
                         }
                         "MessageEdited" -> {
                             val chatJid = ev.optString("chat_jid")
@@ -3086,34 +3311,60 @@ class WhatNextRepository(private val context: Context) {
                         // ------------------------------------------------------------------
                         "StatusReceived", "StatusMediaPosted" -> ev.optJSONObject("status")?.let { s ->
                             val mediaKindStr = s.optJSONObject("kind")?.optString("media").orEmpty()
+                            val id = s.optString("id")
+                            val refObj = JSONObject()
+                            listOf("photo_ref", "video_ref", "poster_ref").forEach { key ->
+                                s.optJSONObject(key)?.let { refObj.put(key, it) }
+                            }
+                            if (id.isNotBlank() && refObj.length() > 0) {
+                                mediaRefs[STATUS_BROADCAST_JID to id] = refObj
+                            }
+                            val existing = statusesList.firstOrNull { it.id == id }
+                            val isPhoto = mediaKindStr.equals("Photo", true) || s.optString("photo_thumbnail").isNotBlank()
+                            val isVideo = mediaKindStr.equals("Video", true) || s.optString("video_thumbnail").isNotBlank()
                             val post = StatusPost(
-                                id = s.optString("id"),
+                                id = id,
                                 authorJid = s.optString("author_jid"),
-                                authorName = s.optString("author_name", s.optString("author_jid").substringBefore('@')),
+                                authorName = s.optString("author_name").ifBlank { resolveName(s.optString("author_jid")) },
                                 body = s.optString("body"),
                                 timestamp = s.optLong("timestamp"),
                                 fromMe = s.optBoolean("from_me"),
-                                isPhoto = mediaKindStr.equals("Photo", true) || s.optString("photo_thumbnail").isNotBlank(),
-                                isVideo = mediaKindStr.equals("Video", true) || s.optString("video_thumbnail").isNotBlank(),
-                                backgroundArgb = if (s.isNull("background_argb")) null else s.optLong("background_argb"),
-                                thumbnailB64 = s.optString("photo_thumbnail").ifBlank { s.optString("video_thumbnail").ifBlank { null } },
+                                isPhoto = isPhoto,
+                                isVideo = isVideo,
+                                localPath = existing?.localPath,
+                                mimeType = existing?.mimeType ?: when {
+                                    isVideo -> "video/mp4"
+                                    isPhoto -> "image/jpeg"
+                                    else -> null
+                                },
+                                backgroundArgb = if (s.isNull("background_argb")) existing?.backgroundArgb else s.optLong("background_argb"),
+                                thumbnailB64 = s.optString("photo_thumbnail").ifBlank { s.optString("video_thumbnail").ifBlank { existing?.thumbnailB64.orEmpty() } }.ifBlank { null },
+                                seen = existing?.seen ?: false,
+                                muted = existing?.muted ?: false,
+                                sourceKind = StatusSourceKind.CONNECTED_WHATSAPP,
                             )
                             if (post.id.isNotBlank()) {
                                 statusesList.removeAll { it.id == post.id }
                                 statusesList.add(0, post)
+                                dirtyStatuses += post
                                 statusesChanged = true
                             }
                         }
                         "StatusDeleted" -> {
                             val id = ev.optString("message_id")
-                            if (statusesList.removeAll { it.id == id }) statusesChanged = true
+                            if (statusesList.removeAll { it.id == id }) {
+                                deletedStatuses += id
+                                statusesChanged = true
+                            }
                         }
                         "StatusMuteChanged" -> {
                             val authorJid = ev.optString("author_jid")
                             val muted = ev.optBoolean("muted")
                             for (idx in statusesList.indices) {
                                 if (statusesList[idx].authorJid == authorJid && statusesList[idx].muted != muted) {
-                                    statusesList[idx] = statusesList[idx].copy(muted = muted)
+                                    val updated = statusesList[idx].copy(muted = muted)
+                                    statusesList[idx] = updated
+                                    dirtyStatuses += updated
                                     statusesChanged = true
                                 }
                             }
@@ -3327,6 +3578,8 @@ class WhatNextRepository(private val context: Context) {
                 replacedLabels = replacedLabels,
                 dirtyQuickReplies = dirtyQuickReplies,
                 deletedQuickReplies = deletedQuickReplies,
+                dirtyStatuses = dirtyStatuses,
+                deletedStatuses = deletedStatuses,
                 mediaRefs = mediaRefs,
                 settingsChanged = settingsChanged,
                 syncActivitySeen = syncActivitySeen,

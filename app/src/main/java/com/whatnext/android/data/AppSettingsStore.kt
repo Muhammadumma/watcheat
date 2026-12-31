@@ -7,6 +7,7 @@ import com.whatnext.android.model.AppSettings
 import com.whatnext.android.model.BugIssue
 import com.whatnext.android.model.BugSeverity
 import com.whatnext.android.model.BugState
+import com.whatnext.android.model.ContactNameFormat
 import com.whatnext.android.ui.theme.AccentChoice
 import com.whatnext.android.ui.theme.CustomThemeConfig
 import com.whatnext.android.ui.theme.ThemeMode
@@ -91,6 +92,13 @@ class AppSettingsStore(context: Context) {
             privacyGroups = prefs.getString("priv_groups", "everyone") ?: "everyone",
             readReceipts = prefs.getBoolean("priv_read_receipts", true),
             typingIndicators = prefs.getBoolean("priv_typing_indicators", true),
+            broadcastOwnPresence = prefs.getBoolean("priv_broadcast_presence", true),
+            contactNameFormat = runCatching {
+                ContactNameFormat.valueOf(prefs.getString("contact_name_format", ContactNameFormat.SAVED_WITH_PROFILE.name)!!)
+            }.getOrDefault(ContactNameFormat.SAVED_WITH_PROFILE),
+            hideSensitivePreviews = prefs.getBoolean("hide_sensitive_previews", false),
+            biometricLockEnabled = prefs.getBoolean("biometric_lock_enabled", false),
+            autoLockTimeoutSecs = prefs.getInt("auto_lock_timeout_secs", 0),
         )
     }
 
@@ -123,6 +131,11 @@ class AppSettingsStore(context: Context) {
             .putString("priv_groups", s.privacyGroups)
             .putBoolean("priv_read_receipts", s.readReceipts)
             .putBoolean("priv_typing_indicators", s.typingIndicators)
+            .putBoolean("priv_broadcast_presence", s.broadcastOwnPresence)
+            .putString("contact_name_format", s.contactNameFormat.name)
+            .putBoolean("hide_sensitive_previews", s.hideSensitivePreviews)
+            .putBoolean("biometric_lock_enabled", s.biometricLockEnabled)
+            .putInt("auto_lock_timeout_secs", s.autoLockTimeoutSecs)
             .putBoolean("ct_enabled", ct.enabled)
             .putString("ct_accent", ct.accent.name)
             .putBoolean("ct_grad_enabled", ct.gradientEnabled)
@@ -227,6 +240,12 @@ class AppSettingsStore(context: Context) {
         val about = prefs.getString("reg_about", null) ?: "Hey there! I am using P Life."
         return Triple(phone, name, about)
     }
+
+    fun setLastBackgroundMs(ms: Long) {
+        prefs.edit().putLong("last_background_ms", ms).apply()
+    }
+
+    fun getLastBackgroundMs(): Long = prefs.getLong("last_background_ms", 0L)
 
     fun clearRegisteredAccount() {
         prefs.edit()

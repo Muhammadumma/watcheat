@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Backspace
+import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -29,6 +30,7 @@ fun AppLockScreen(
     subtitle: String = "Enter your PIN to continue",
     minDigits: Int = 4,
     onVerifyOrSubmit: (String) -> Boolean,
+    onBiometricClick: (() -> Unit)? = null,
     onCancel: (() -> Unit)? = null,
 ) {
     val colors = LocalWhatNextColors.current
@@ -119,6 +121,13 @@ fun AppLockScreen(
                             }
                         }
                     }
+                }
+            }
+            if (onBiometricClick != null) {
+                TextButton(onClick = onBiometricClick) {
+                    Icon(Icons.Filled.Fingerprint, contentDescription = "Biometric unlock", tint = colors.accent)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Use Biometric", color = colors.accent, fontWeight = FontWeight.Medium)
                 }
             }
             if (onCancel != null) {

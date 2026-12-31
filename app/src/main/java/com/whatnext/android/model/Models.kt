@@ -26,7 +26,18 @@ enum class DisappearingTimer(val secs: Int, val label: String) {
     }
 }
 
-enum class MainTab { CHATS, UPDATES, COMMUNITIES, CALLS }
+enum class MainTab { CHATS, UPDATES, STUDIO, TOOLS, COMMUNITIES, CALLS }
+enum class ContactNameFormat(val label: String) {
+    SAVED_NAME("Saved name"),
+    PROFILE_NAME("WhatsApp profile name"),
+    PHONE_NUMBER("Phone number"),
+    SAVED_WITH_PROFILE("Saved + profile name"),
+}
+enum class StatusSourceKind(val label: String) {
+    CONNECTED_WHATSAPP("Connected WhatsApp"),
+    USER_SELECTED("Selected by you"),
+    LOCALLY_SAVED("Saved locally"),
+}
 enum class ChatFilter { ALL, UNREAD, FAVORITES, GROUPS }
 enum class SearchFilter { ALL, PHOTOS, VIDEOS, LINKS, GIFS, AUDIO, DOCUMENTS, POLLS }
 enum class ConnectPhase { LOADING, QR, PHONE, PASSKEY, SYNCING, FAILED }
@@ -195,6 +206,12 @@ data class Chat(
     val own: Boolean = false,
     val typing: Boolean = false,
     val online: Boolean = false,
+    val lastSeen: Long? = null,
+    val savedContactName: String? = null,
+    val pushName: String? = null,
+    val businessName: String? = null,
+    val customDisplayName: String? = null,
+    val phoneNumber: String? = null,
     val about: String? = null,
     val username: String? = null,
     val avatarSeed: Int = 0,
@@ -251,6 +268,11 @@ data class StatusPost(
     val isVideo: Boolean = false,
     val isPhoto: Boolean = false,
     val assetName: String? = null,
+    val localPath: String? = null,
+    val mimeType: String? = null,
+    val durationMs: Long = 0L,
+    val mediaLoading: Boolean = false,
+    val sourceKind: StatusSourceKind = StatusSourceKind.CONNECTED_WHATSAPP,
     val thumbnailB64: String? = null,
     val backgroundArgb: Long? = null,
     val fontStyle: Int = 0,
@@ -535,6 +557,11 @@ data class AppSettings(
     val statusAudienceJids: Set<String> = emptySet(),
     val readReceipts: Boolean = true,
     val typingIndicators: Boolean = true,
+    val broadcastOwnPresence: Boolean = true,
+    val contactNameFormat: ContactNameFormat = ContactNameFormat.SAVED_WITH_PROFILE,
+    val hideSensitivePreviews: Boolean = false,
+    val biometricLockEnabled: Boolean = false,
+    val autoLockTimeoutSecs: Int = 0,
     val twoStepEnabled: Boolean = false,
     val emailAddress: String = "",
     val awayMessage: AutoMessageConfig = AutoMessageConfig(

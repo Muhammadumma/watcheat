@@ -26,6 +26,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.whatnext.android.contacts.ContactNameResolver
 import com.whatnext.android.i18n.WhatNextStrings
 import com.whatnext.android.model.*
 import com.whatnext.android.ui.components.*
@@ -49,6 +50,9 @@ fun ChatsTab(
     onOpenSettings: () -> Unit,
     onOpenAccountMenu: () -> Unit,
     onOpenGlobalSearch: () -> Unit,
+    onOpenContacts: () -> Unit = {},
+    onOpenCommunities: () -> Unit = {},
+    onOpenPrivacyDashboard: () -> Unit = {},
     onConnectLiveWhatsapp: () -> Unit = {},
     onRefreshSync: () -> Unit = {},
     onFilterChange: (ChatFilter) -> Unit,
@@ -121,6 +125,9 @@ fun ChatsTab(
                         DropdownMenu(expanded = showTopMenu, onDismissRequest = { showTopMenu = false }, containerColor = colors.popup) {
                             DropdownMenuItem(text = { Text(WhatNextStrings.t("chats.new_group", locale), color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenNewGroup() })
                             DropdownMenuItem(text = { Text(WhatNextStrings.t("chats.broadcast_lists", locale), color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenBroadcasts() })
+                            DropdownMenuItem(text = { Text("Communities", color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenCommunities() })
+                            DropdownMenuItem(text = { Text("Contacts & Profiles", color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenContacts() })
+                            DropdownMenuItem(text = { Text("Presence & Privacy", color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenPrivacyDashboard() })
                             DropdownMenuItem(text = { Text(WhatNextStrings.t("profile.starred_messages", locale), color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenStarred() })
                             DropdownMenuItem(text = { Text(WhatNextStrings.t("business.tools", locale), color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenBusinessTools() })
                             DropdownMenuItem(text = { Text(WhatNextStrings.t("shell.action_payments", locale), color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenPayments() })
@@ -348,6 +355,8 @@ fun ChatsTab(
                         ChatRowItem(
                             chat = chat,
                             labels = state.labels,
+                            nameFormat = state.settings.contactNameFormat,
+                            hidePreviews = state.settings.hideSensitivePreviews,
                             onClick = { onOpenChat(chat.jid) },
                             onLongClick = { menuChat = chat },
                         )
@@ -460,10 +469,16 @@ private fun FolderRow(icon: androidx.compose.ui.graphics.vector.ImageVector, tit
 fun ChatRowItem(
     chat: Chat,
     labels: List<ChatLabel> = emptyList(),
+    nameFormat: ContactNameFormat = ContactNameFormat.SAVED_WITH_PROFILE,
+    hidePreviews: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit = {},
 ) {
     val colors = LocalWhatNextColors.current
+    val resolvedName = if (chat.kind == ChatKind.DM && !chat.metaAi) {
+        ContactNameResolver.resolve(chat, nameFormat)
+    } else null
+    val displayTitle = resolvedName?.primary ?: chat.title
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -473,7 +488,7 @@ fun ChatRowItem(
         horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         WhatNextAvatar(
-            name = chat.title,
+            name = displayTitle,
             seed = chat.avatarSeed,
             size = 49.dp,
             photoB64 = chat.photoB64,
@@ -487,7 +502,7 @@ fun ChatRowItem(
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(
-                        text = if (chat.own) "${chat.title} (You)" else chat.title,
+                        text = if (chat.own) "$displayTitle (You)" else displayTitle,
                         color = colors.textPrimary,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -508,6 +523,7 @@ fun ChatRowItem(
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     when {
+                        hidePreviews -> Text("Message preview hidden", color = colors.textFaint, fontSize = 13.5.sp, fontStyle = FontStyle.Italic)
                         chat.typing -> Text("typing…", color = colors.accent, fontSize = 14.sp, fontStyle = FontStyle.Italic)
                         chat.draft.isNotBlank() -> {
                             Text("Draft: ", color = colors.accent, fontSize = 14.sp, fontWeight = FontWeight.Medium)

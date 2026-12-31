@@ -1214,6 +1214,9 @@ fn status_to_json(s: &LiveStatus) -> Value {
         "video_thumbnail": opt_b64_enc(&s.video_thumbnail),
         "video_width": s.video_width,
         "video_height": s.video_height,
+        "photo_ref": s.photo_ref.as_ref().map(|r| ref_to_json(&r.direct_path, &r.media_key, &r.file_sha256, &r.file_enc_sha256, r.file_length)),
+        "video_ref": s.video_ref.as_ref().map(|r| ref_to_json(&r.direct_path, &r.media_key, &r.file_sha256, &r.file_enc_sha256, r.file_length)),
+        "poster_ref": s.poster_ref.as_ref().map(poster_ref_to_json),
     })
 }
 
