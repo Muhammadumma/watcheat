@@ -83,6 +83,8 @@ fun ConversationScreen(
     onClearChat: () -> Unit,
     onFollowChannel: (Channel) -> Unit,
     onShowToast: (String) -> Unit,
+    onRequestMediaDownload: (Message) -> Unit = {},
+    onLoadOlderMessages: () -> Unit = {},
 ) {
     val colors = LocalWhatNextColors.current
     val context = LocalContext.current
@@ -292,6 +294,38 @@ fun ConversationScreen(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(vertical = 8.dp),
             ) {
+                if (chat.jid in state.chatsWithMoreHistory || (messages.isNotEmpty() && !state.isDemo && !state.isLocalOnly && chat.kind != ChatKind.CHANNEL)) {
+                    item(key = "load_older_history") {
+                        val isLoading = chat.jid in state.loadingHistoryChats
+                        Box(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Surface(
+                                color = colors.bgPanelAlt,
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier.clickable(enabled = !isLoading) { onLoadOlderMessages() },
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    if (isLoading) {
+                                        CircularProgressIndicator(
+                                            color = colors.accent,
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                        Text("Loading older messages…", color = colors.textSecondary, fontSize = 12.sp)
+                                    } else {
+                                        Text("Load older messages", color = colors.accent, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 itemsIndexed(messages, key = { _, m -> m.id }) { idx, msg ->
                     val prev = messages.getOrNull(idx - 1)
                     val curDay = FormatUtils.formatDateDivider(msg.timestamp)
@@ -331,7 +365,12 @@ fun ConversationScreen(
                             }
                         },
                         onOpenOrder = { openOrder = it },
-                        onOpenMedia = { mediaViewerMsg = it },
+                        onOpenMedia = { clicked ->
+                            if ((clicked.content as? MessageContent.Media)?.localPath.isNullOrBlank()) {
+                                onRequestMediaDownload(clicked)
+                            }
+                            mediaViewerMsg = clicked
+                        },
                     )
                 }
             }
@@ -861,13 +900,16 @@ fun ConversationScreen(
     }
 
     // Photo/Video Fullscreen Viewer
-    mediaViewerMsg?.let { msg ->
+    mediaViewerMsg?.let { initialMsg ->
+        val msg = messages.firstOrNull { it.id == initialMsg.id } ?: initialMsg
         val c = msg.content as? MessageContent.Media
         val bmp = rememberFileBitmap(c?.localPath) ?: rememberAssetBitmap(c?.assetName) ?: rememberBase64Bitmap(msg.thumbnailB64)
         Dialog(onDismissRequest = { mediaViewerMsg = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
             Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
                 if (bmp != null) {
                     Image(bmp.asImageBitmap(), contentDescription = c?.caption, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+                } else {
+                    CircularProgressIndicator(color = Color(0xFF25D366), modifier = Modifier.align(Alignment.Center))
                 }
                 IconButton(onClick = { mediaViewerMsg = null }, modifier = Modifier.align(Alignment.TopStart).systemBarsPadding().padding(8.dp)) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close", tint = Color.White)

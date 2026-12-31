@@ -1,6 +1,7 @@
 package com.whatnext.android.data
 
 import android.content.Context
+import android.util.Base64
 import com.whatnext.android.bridge.NativeBridge
 import com.whatnext.android.model.*
 import com.whatnext.android.service.WhatsAppKeepAliveService
@@ -16,6 +17,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /** Central state repository driving both Live Rust WhatsApp sessions and Demo mode. */
 class WhatNextRepository(private val context: Context) {
@@ -26,14 +28,20 @@ class WhatNextRepository(private val context: Context) {
     private var sessionId: Long = 0L
     private var pollJob: Job? = null
     private var pairRequestJob: Job? = null
+    private var syncKeepAliveJob: Job? = null
     private val requestedAvatars = mutableSetOf<String>()
+    private val mediaRefsByMessage = ConcurrentHashMap<Pair<String, String>, JSONObject>()
     @Volatile
     private var activeOpenChatJid: String? = null
+    @Volatile
+    private var lastSyncActivityMs: Long = 0L
+    @Volatile
+    private var offlineSyncDone: Boolean = false
 
     private fun maybeRequestAvatar(jid: String) {
         if (_state.value.isDemo || sessionId == 0L || jid.isBlank()) return
         synchronized(requestedAvatars) {
-            if (requestedAvatars.size >= 40 || !requestedAvatars.add(jid)) return
+            if (requestedAvatars.size >= 150 || !requestedAvatars.add(jid)) return
         }
         sendCommand(
             JSONObject()
@@ -50,6 +58,165 @@ class WhatNextRepository(private val context: Context) {
         sendCommand(JSONObject().put("type", "FetchGroupInviteLink").put("chat_jid", chatJid).put("reset", false))
     }
 
+    fun loadContactOrBusinessInfo(chatJid: String) {
+        if (_state.value.isDemo || sessionId == 0L || chatJid.isBlank()) return
+        if (chatJid.endsWith("@g.us") || chatJid.endsWith("@newsletter")) return
+        sendCommand(JSONObject().put("type", "FetchContactInfo").put("chat_jid", chatJid))
+        sendCommand(JSONObject().put("type", "FetchContactAbout").put("chat_jid", chatJid))
+        sendCommand(JSONObject().put("type", "FetchBusinessProfile").put("chat_jid", chatJid))
+    }
+
+    fun onOpenConversation(chatJid: String, kind: ChatKind) {
+        activeOpenChatJid = chatJid
+        markChatRead(chatJid)
+        if (_state.value.isDemo || sessionId == 0L) return
+        when (kind) {
+            ChatKind.CHANNEL -> {
+                val chName = _state.value.channels.firstOrNull { it.jid == chatJid }?.name
+                    ?: _state.value.chats.firstOrNull { it.jid == chatJid }?.title
+                    ?: ""
+                sendCommand(JSONObject().put("type", "WatchChannel").put("jid", chatJid))
+                sendCommand(JSONObject().put("type", "FetchChannelInfo").put("jid", chatJid))
+                sendCommand(
+                    JSONObject()
+                        .put("type", "FetchChannelHistory")
+                        .put("jid", chatJid)
+                        .put("channel_name", chName)
+                        .put("count", 25),
+                )
+            }
+            ChatKind.DM, ChatKind.GROUP -> {
+                sendCommand(JSONObject().put("type", "WarmChatCache").put("chat_jid", chatJid))
+                if (kind == ChatKind.DM && _state.value.chats.firstOrNull { it.jid == chatJid }?.photoB64.isNullOrBlank()) {
+                    maybeRequestAvatar(chatJid)
+                }
+            }
+            ChatKind.BROADCAST -> {}
+        }
+    }
+
+    fun loadOlderMessages(chatJid: String) {
+        if (_state.value.isDemo || _state.value.isLocalOnly || sessionId == 0L) return
+        if (chatJid in _state.value.loadingHistoryChats) return
+        val oldest = _state.value.messagesByChat[chatJid]?.minByOrNull { it.timestamp } ?: return
+        _state.update { it.copy(loadingHistoryChats = it.loadingHistoryChats + chatJid) }
+        sendCommand(
+            JSONObject()
+                .put("type", "FetchOlderMessages")
+                .put("chat_jid", chatJid)
+                .put("oldest_message_id", oldest.id)
+                .put("oldest_from_me", oldest.fromMe)
+                .put("oldest_timestamp_ms", oldest.timestamp * 1000L),
+        )
+    }
+
+    fun requestMediaDownload(chatJid: String, msg: Message) {
+        if (_state.value.isDemo || sessionId == 0L) return
+        val media = msg.content as? MessageContent.Media ?: return
+        val refs = mediaRefsByMessage[chatJid to msg.id]
+        when (media.mediaKind) {
+            MediaKind.PHOTO -> {
+                val cmd = JSONObject()
+                    .put("type", "FetchPhoto")
+                    .put("chat_jid", chatJid)
+                    .put("message_id", msg.id)
+                refs?.optJSONObject("photo_ref")?.let { cmd.put("photo_ref", it) }
+                sendCommand(cmd)
+            }
+            MediaKind.VOICE, MediaKind.AUDIO -> {
+                val cmd = JSONObject()
+                    .put("type", "FetchVoice")
+                    .put("chat_jid", chatJid)
+                    .put("message_id", msg.id)
+                refs?.optJSONObject("voice_ref")?.let { cmd.put("voice_ref", it) }
+                sendCommand(cmd)
+            }
+            MediaKind.VIDEO -> {
+                val cmd = JSONObject()
+                    .put("type", "FetchVideo")
+                    .put("chat_jid", chatJid)
+                    .put("message_id", msg.id)
+                    .put("view_once", msg.viewOnce)
+                refs?.optJSONObject("video_ref")?.let { cmd.put("video_ref", it) }
+                sendCommand(cmd)
+            }
+            MediaKind.STICKER -> {
+                val cmd = JSONObject()
+                    .put("type", "FetchSticker")
+                    .put("chat_jid", chatJid)
+                    .put("message_id", msg.id)
+                refs?.optJSONObject("sticker_ref")?.let { cmd.put("sticker_ref", it) }
+                sendCommand(cmd)
+            }
+            MediaKind.DOCUMENT -> {
+                val cmd = JSONObject()
+                    .put("type", "DownloadMedia")
+                    .put("chat_jid", chatJid)
+                    .put("message_id", msg.id)
+                refs?.optJSONObject("document_ref")?.let { cmd.put("document_ref", it) }
+                sendCommand(cmd)
+            }
+        }
+    }
+
+    fun triggerPostConnectSync() {
+        if (_state.value.isDemo || sessionId == 0L) return
+        sendCommand(JSONObject().put("type", "FetchParticipatingCommunities"))
+        sendCommand(JSONObject().put("type", "FetchChannels"))
+        sendCommand(JSONObject().put("type", "FetchChannelDirectory"))
+        sendCommand(JSONObject().put("type", "FetchOwnProfile"))
+        sendCommand(JSONObject().put("type", "FetchOwnBusinessProfile"))
+        sendCommand(JSONObject().put("type", "FetchBusinessCategories"))
+        sendCommand(JSONObject().put("type", "RebuildLabels"))
+    }
+
+    fun refreshSync() {
+        if (_state.value.isDemo || _state.value.isLocalOnly) return
+        if (sessionId == 0L) {
+            startLiveSession(connectQr = !_state.value.hasSavedSession)
+            showToast("Reconnecting to WhatsApp…")
+            return
+        }
+        lastSyncActivityMs = System.currentTimeMillis()
+        _state.update { it.copy(isSyncingHistory = true) }
+        WhatsAppKeepAliveService.start(context, "Syncing WhatsApp chats…")
+        triggerPostConnectSync()
+        val rawJids = _state.value.chats
+            .filter { isRawTitle(it.title, it.jid) }
+            .map { it.jid }
+            .take(100)
+        if (rawJids.isNotEmpty()) {
+            sendCommand(JSONObject().put("type", "ResolveTitles").put("jids", JSONArray(rawJids)))
+        }
+        startSyncKeepAliveWatchdog()
+        showToast("Refreshing WhatsApp data…")
+    }
+
+    private fun startSyncKeepAliveWatchdog() {
+        syncKeepAliveJob?.cancel()
+        val startedAt = System.currentTimeMillis()
+        syncKeepAliveJob = scope.launch {
+            while (isActive && System.currentTimeMillis() - startedAt < 90_000L) {
+                delay(3_000L)
+                val now = System.currentTimeMillis()
+                val idleMs = now - lastSyncActivityMs
+                val st = _state.value
+                val done = (st.syncPercent == 100 && idleMs >= 8_000L) ||
+                    (st.chats.isNotEmpty() && idleMs >= 20_000L) ||
+                    (offlineSyncDone && idleMs >= 35_000L)
+                if (done) {
+                    _state.update { it.copy(isSyncingHistory = false, syncPercent = if (it.syncPercent == 100) null else it.syncPercent) }
+                    WhatsAppKeepAliveService.stop(context)
+                    return@launch
+                }
+            }
+            if (isActive) {
+                _state.update { it.copy(isSyncingHistory = false) }
+                WhatsAppKeepAliveService.stop(context)
+            }
+        }
+    }
+
     fun setActiveOpenChat(jid: String?) {
         activeOpenChatJid = jid
     }
@@ -60,7 +227,7 @@ class WhatNextRepository(private val context: Context) {
     }
 
     private fun clearUnpairedSessionFiles(slot: String, force: Boolean = false) {
-        if (!force && settingsStore.isSlotPaired(slot)) return
+        if (!force) return
         val dir = File(context.filesDir, "whatnext/accounts/$slot")
         listOf("session.db", "session.db-wal", "session.db-shm").forEach { name ->
             runCatching { File(dir, name).delete() }
@@ -84,6 +251,8 @@ class WhatNextRepository(private val context: Context) {
                 isLinked = false,
                 isLocalOnly = false,
                 isDemo = false,
+                isSyncingHistory = false,
+                syncPercent = null,
                 pairCode = null,
                 pairError = null,
                 qrPayload = null,
@@ -94,7 +263,7 @@ class WhatNextRepository(private val context: Context) {
                 connectPhase = ConnectPhase.PHONE,
             )
         }
-        startLiveSession(connectQr = false)
+        startLiveSession(connectQr = false, clearExistingUnpaired = true)
     }
 
     private val _state: MutableStateFlow<AppState>
@@ -114,47 +283,74 @@ class WhatNextRepository(private val context: Context) {
         val savedLiveSession = hasSavedWhatsappSession(activeSlot)
         val cachedChats = runCatching { archiveDb.loadChats() }.getOrDefault(emptyList())
         val cachedMsgs = runCatching { archiveDb.loadAllMessages() }.getOrDefault(emptyMap())
-        val initial = if (regAccount != null && !savedLiveSession) {
-            val (phone, name, about) = regAccount
-            val selfJid = "$phone@s.whatsapp.net"
-            val chats = if (cachedChats.isNotEmpty()) cachedChats else listOf(
-                Chat(
-                    jid = selfJid,
-                    title = name,
-                    kind = ChatKind.DM,
-                    subtitle = "+$phone",
-                    preview = "Message yourself on P Life",
-                    timestamp = System.currentTimeMillis() / 1000L,
-                    own = true,
-                    avatarSeed = FormatUtils.avatarSeedForJid(selfJid),
-                ),
-            )
-            AppState(
+        val cachedCalls = runCatching { archiveDb.loadCalls() }.getOrDefault(emptyList())
+        val cachedLabels = runCatching { archiveDb.loadLabels() }.getOrDefault(emptyList())
+        val cachedQuickReplies = runCatching { archiveDb.loadQuickReplies() }.getOrDefault(emptyList())
+        val initial = when {
+            regAccount != null && !savedLiveSession -> {
+                val (phone, name, about) = regAccount
+                val selfJid = "$phone@s.whatsapp.net"
+                val chats = if (cachedChats.isNotEmpty()) cachedChats else listOf(
+                    Chat(
+                        jid = selfJid,
+                        title = name,
+                        kind = ChatKind.DM,
+                        subtitle = "+$phone",
+                        preview = "Message yourself on P Life",
+                        timestamp = System.currentTimeMillis() / 1000L,
+                        own = true,
+                        avatarSeed = FormatUtils.avatarSeedForJid(selfJid),
+                    ),
+                )
+                AppState(
+                    isLinked = true,
+                    isLocalOnly = true,
+                    isDemo = false,
+                    hasSavedSession = false,
+                    connectionBanner = ConnectionBannerState.ONLINE,
+                    isAppLocked = hasAppPin,
+                    hasAppLockPin = hasAppPin,
+                    hasChatLockPin = hasChatPin,
+                    settings = effectiveSettings,
+                    ownProfile = OwnProfileState(name = name, jid = selfJid, about = about),
+                    chats = chats,
+                    messagesByChat = cachedMsgs,
+                    calls = cachedCalls,
+                    labels = cachedLabels,
+                    quickReplies = cachedQuickReplies,
+                    bugIssues = settingsStore.loadBugIssues(),
+                )
+            }
+            savedLiveSession -> AppState(
                 isLinked = true,
-                isLocalOnly = true,
-                isDemo = false,
-                hasSavedSession = false,
-                connectionBanner = ConnectionBannerState.ONLINE,
-                isAppLocked = hasAppPin,
-                hasAppLockPin = hasAppPin,
-                hasChatLockPin = hasChatPin,
-                settings = effectiveSettings,
-                ownProfile = OwnProfileState(name = name, jid = selfJid, about = about),
-                chats = chats,
-                messagesByChat = cachedMsgs,
-                bugIssues = settingsStore.loadBugIssues(),
-            )
-        } else {
-            AppState(
-                isLinked = false,
                 isLocalOnly = false,
-                hasSavedSession = savedLiveSession,
+                isDemo = false,
+                hasSavedSession = true,
+                connectionBanner = ConnectionBannerState.RECONNECTING,
                 isAppLocked = hasAppPin,
                 hasAppLockPin = hasAppPin,
                 hasChatLockPin = hasChatPin,
                 settings = effectiveSettings,
                 chats = cachedChats,
                 messagesByChat = cachedMsgs,
+                calls = cachedCalls,
+                labels = cachedLabels,
+                quickReplies = cachedQuickReplies,
+                bugIssues = settingsStore.loadBugIssues(),
+            )
+            else -> AppState(
+                isLinked = false,
+                isLocalOnly = false,
+                hasSavedSession = false,
+                isAppLocked = hasAppPin,
+                hasAppLockPin = hasAppPin,
+                hasChatLockPin = hasChatPin,
+                settings = effectiveSettings,
+                chats = cachedChats,
+                messagesByChat = cachedMsgs,
+                calls = cachedCalls,
+                labels = cachedLabels,
+                quickReplies = cachedQuickReplies,
                 bugIssues = settingsStore.loadBugIssues(),
             )
         }
@@ -181,7 +377,7 @@ class WhatNextRepository(private val context: Context) {
         startLiveSession(connectQr = false)
     }
 
-    fun startLiveSession(connectQr: Boolean = true) {
+    fun startLiveSession(connectQr: Boolean = true, clearExistingUnpaired: Boolean = false) {
         stopSession()
         val s = _state.value.settings
         if (!NativeBridge.isLoaded) {
@@ -216,8 +412,11 @@ class WhatNextRepository(private val context: Context) {
                 connectPhase = if (connectQr) ConnectPhase.QR else ConnectPhase.PHONE,
             )
         }
-        clearUnpairedSessionFiles(s.activeSlot)
+        if (clearExistingUnpaired && !settingsStore.isSlotPaired(s.activeSlot)) {
+            clearUnpairedSessionFiles(s.activeSlot, force = true)
+        }
         synchronized(requestedAvatars) { requestedAvatars.clear() }
+        offlineSyncDone = false
         val keyHex = settingsStore.loadOrCreateDbKeyHex()
         val dataDir = File(context.filesDir, "whatnext").apply { mkdirs() }.absolutePath
         sessionId = NativeBridge.nativeStartSession(dataDir, s.activeSlot, keyHex, false)
@@ -444,6 +643,8 @@ class WhatNextRepository(private val context: Context) {
     fun stopSession() {
         pairRequestJob?.cancel()
         pairRequestJob = null
+        syncKeepAliveJob?.cancel()
+        syncKeepAliveJob = null
         pollJob?.cancel()
         pollJob = null
         WhatsAppKeepAliveService.stop(context)
@@ -457,16 +658,18 @@ class WhatNextRepository(private val context: Context) {
         pollJob?.cancel()
         pollJob = scope.launch {
             while (isActive && sessionId != 0L) {
-                val raw = runCatching { NativeBridge.nativePollEvents(sessionId, 64) }.getOrDefault("[]")
+                val raw = runCatching { NativeBridge.nativePollEvents(sessionId, 256) }.getOrDefault("[]")
                 if (raw.length > 2) {
-                    runCatching {
-                        val arr = JSONArray(raw)
-                        for (i in 0 until arr.length()) {
-                            handleBridgeEvent(arr.getJSONObject(i))
-                        }
+                    val arr = runCatching { JSONArray(raw) }.onFailure {
+                        recordBug("bridge", "poll_json", it.message ?: "invalid JSON batch", BugSeverity.WARNING)
+                    }.getOrNull()
+                    if (arr != null && arr.length() > 0) {
+                        processEventBatch(arr)
+                        yield()
+                        continue
                     }
                 }
-                delay(50L)
+                delay(40L)
             }
         }
     }
@@ -1572,683 +1775,1810 @@ class WhatNextRepository(private val context: Context) {
         }
     }
 
-    private fun handleBridgeEvent(ev: JSONObject) {
-        when (ev.optString("type")) {
-            "QrCode" -> {
-                val payload = ev.optString("payload")
-                val mat = ev.optJSONObject("matrix")?.let {
-                    QrMatrix(it.optInt("size"), it.optString("modules"))
-                }
-                _state.update {
-                    it.copy(
-                        whatsappServerReady = true,
-                        connectPhase = if (it.isRequestingPairCode || !it.pairCode.isNullOrBlank()) ConnectPhase.PHONE else ConnectPhase.QR,
-                        qrPayload = payload,
-                        qrMatrix = mat,
-                        qrReceivedAtMs = System.currentTimeMillis(),
-                        qrExpired = false,
-                        connectionStatusDetail = null,
-                    )
-                }
-            }
-            "QrExpired" -> {
-                val hasActivePairFlow = !_state.value.pairCode.isNullOrBlank() || _state.value.isRequestingPairCode
-                _state.update {
-                    it.copy(
-                        qrExpired = true,
-                        whatsappServerReady = if (hasActivePairFlow) it.whatsappServerReady else false,
-                    )
-                }
-                if (!hasActivePairFlow) {
-                    // whatsapp-rust closes the socket on QR exhaustion when no pair code is outstanding.
-                    stopSession()
-                }
-            }
-            "PairCode" -> {
-                val code = ev.optString("code")
-                _state.update {
-                    it.copy(
-                        whatsappServerReady = true,
-                        connectPhase = ConnectPhase.PHONE,
-                        pairCode = code,
-                        isRequestingPairCode = false,
-                        pairError = null,
-                        connectionStatusDetail = null,
-                    )
-                }
-                if (code.isNotBlank()) {
-                    WhatsAppKeepAliveService.start(context, "Enter code $code in WhatsApp → Linked devices")
-                }
-            }
-            "PasskeyConfirmation" -> _state.update { it.copy(whatsappServerReady = true, connectPhase = ConnectPhase.PASSKEY, passkeyCode = ev.optString("code")) }
-            "PasskeyFailed" -> {
-                val msg = ev.optString("message", "Passkey verification failed")
-                _state.update { it.copy(isRequestingPairCode = false, pairError = msg) }
-                if (!_state.value.isLinked) WhatsAppKeepAliveService.stop(context)
-                showToast(msg)
-            }
-            "Connected" -> {
-                settingsStore.clearRegisteredAccount()
-                settingsStore.setSlotPaired(_state.value.settings.activeSlot, true)
-                _state.update {
-                    it.copy(
-                        whatsappServerReady = true,
-                        isLinked = true,
-                        isLocalOnly = false,
-                        hasSavedSession = true,
-                        isRequestingPairCode = false,
-                        pairError = null,
-                        connectionStatusDetail = null,
-                        connectionBanner = ConnectionBannerState.ONLINE,
-                    )
-                }
-                WhatsAppKeepAliveService.start(context, "Syncing WhatsApp chats…")
-            }
-            "LoggedOut" -> {
-                settingsStore.setSlotPaired(_state.value.settings.activeSlot, false)
-                WhatsAppKeepAliveService.stop(context)
-                _state.update {
-                    it.copy(
-                        whatsappServerReady = false,
-                        isLinked = false,
-                        isLocalOnly = false,
-                        hasSavedSession = false,
-                        isRequestingPairCode = false,
-                        pairCode = null,
-                        connectPhase = ConnectPhase.PHONE,
-                        qrPayload = null,
-                        qrMatrix = null,
-                        qrReceivedAtMs = 0L,
-                    )
-                }
-            }
-            "AccountRestricted" -> showToast("WhatsApp temporarily restricted sending on this account.")
-            "MetaAiOffered" -> _state.update { it.copy(metaAiOfferedJid = ev.optString("chat_jid").ifBlank { it.metaAiOfferedJid }) }
-            "ConnectionLost" -> {
-                val reason = ev.optString("reason").ifBlank { null }
-                _state.update {
-                    it.copy(
-                        whatsappServerReady = false,
-                        connectionStatusDetail = reason,
-                        connectionBanner = ConnectionBannerState.RECONNECTING,
-                    )
-                }
-            }
-            "SyncProgress" -> _state.update {
-                it.copy(syncPercent = if (ev.isNull("percent")) null else ev.optInt("percent"))
-            }
-            "SyncCompleted" -> {
-                WhatsAppKeepAliveService.stop(context)
-                _state.update { it.copy(syncPercent = null, connectionBanner = ConnectionBannerState.ONLINE) }
-            }
-            "SyncInterrupted" -> _state.update { it.copy(connectionBanner = ConnectionBannerState.SYNC_PAUSED) }
-            "TemporaryBan" -> _state.update { it.copy(connectionBanner = ConnectionBannerState.BANNED) }
-            "Crashed" -> {
-                val summary = ev.optString("summary", "Backend restarted")
-                recordBug("backend", "crash", summary, BugSeverity.CRITICAL)
-                if (!_state.value.isLinked) WhatsAppKeepAliveService.stop(context)
-                _state.update {
-                    it.copy(
-                        connectionBanner = ConnectionBannerState.CRASHED,
-                        isRequestingPairCode = false,
-                        pairError = summary,
-                    )
-                }
-            }
-            "Error" -> {
-                val msg = ev.optString("message", "Unknown error")
-                recordBug("backend", "error", msg, BugSeverity.ERROR)
-                if (!_state.value.isLinked) WhatsAppKeepAliveService.stop(context)
-                _state.update { it.copy(isRequestingPairCode = false, pairError = msg) }
-                showToast(msg)
-            }
-            "OwnProfile" -> ev.optJSONObject("profile")?.let { p ->
-                _state.update {
-                    it.copy(
-                        ownProfile = OwnProfileState(
-                            name = p.optString("name", it.ownProfile.name),
-                            jid = p.optString("jid"),
-                            lid = p.optString("lid"),
-                            about = p.optString("about"),
-                            username = p.optString("username").ifBlank { null },
-                            photoB64 = p.optString("photo").ifBlank { null },
-                        ),
-                    )
-                }
-            }
-            "ChatUpsert" -> ev.optJSONObject("chat")?.let { c ->
-                val jid = c.optString("jid")
-                val kind = when (c.optString("kind")) {
-                    "Group" -> ChatKind.GROUP
-                    "Channel" -> ChatKind.CHANNEL
-                    "Broadcast" -> ChatKind.BROADCAST
-                    else -> ChatKind.DM
-                }
-                val newChat = Chat(
-                    jid = jid,
-                    title = c.optString("title", jid.substringBefore('@')),
-                    kind = kind,
-                    preview = RichTextParser.flattenPreview(c.optString("preview")),
-                    previewSender = c.optString("preview_sender").ifBlank { null },
-                    timestamp = c.optLong("timestamp"),
-                    unreadCount = c.optInt("unread"),
-                    archived = c.optBoolean("archived"),
-                    locked = c.optBoolean("locked"),
-                    pinned = c.optBoolean("pinned"),
-                    muted = c.optBoolean("muted"),
-                    muteUntil = c.optLong("mute_until"),
-                    disappearingSecs = c.optInt("ephemeral_secs"),
-                    parentJid = c.optString("parent_jid").ifBlank { null },
-                    isParent = c.optBoolean("is_parent"),
-                    metaAi = FormatUtils.isMetaAiJid(jid),
-                    verified = FormatUtils.isMetaAiJid(jid),
-                    avatarSeed = FormatUtils.avatarSeedForJid(jid),
-                )
-                runCatching { archiveDb.upsertChat(newChat) }
-                _state.update { st ->
-                    val existing = st.chats.firstOrNull { it.jid == jid }
-                    val merged = if (existing != null) {
-                        newChat.copy(
-                            unreadCount = if (c.optBoolean("unread_reported") || newChat.unreadCount > 0) newChat.unreadCount else existing.unreadCount,
-                            pinned = existing.pinned || newChat.pinned,
-                            archived = existing.archived || newChat.archived,
-                            muted = existing.muted || newChat.muted,
-                            locked = existing.locked || newChat.locked,
-                            favorite = existing.favorite,
-                            labelIds = existing.labelIds,
-                            draft = existing.draft,
-                        )
-                    } else newChat
-                    val next = (st.chats.filterNot { it.jid == jid } + merged)
-                        .sortedWith(compareByDescending<Chat> { it.pinned }.thenByDescending { it.timestamp })
-                    st.copy(chats = next)
-                }
-                if (_state.value.chats.firstOrNull { it.jid == jid }?.photoB64.isNullOrBlank()) {
-                    maybeRequestAvatar(jid)
-                }
-            }
-            "ChatRenamed" -> {
-                val jid = ev.optString("chat_jid")
-                val title = ev.optString("title").trim()
-                if (jid.isNotBlank() && title.isNotBlank()) {
-                    var updated: Chat? = null
-                    _state.update { st ->
-                        val next = st.chats.map { c ->
-                            if (c.jid == jid) c.copy(title = title).also { updated = it } else c
-                        }
-                        st.copy(chats = next)
-                    }
-                    updated?.let { runCatching { archiveDb.upsertChat(it) } }
-                }
-            }
-            "SavedContacts" -> ev.optJSONArray("contacts")?.let { arr ->
-                val list = mutableListOf<Pair<String, String>>()
-                val nameMap = mutableMapOf<String, String>()
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    val jid = o.optString("jid")
-                    val name = o.optString("name").trim()
-                    if (jid.isNotBlank() && name.isNotBlank()) {
-                        list += jid to name
-                        nameMap[jid] = name
-                    }
-                }
-                _state.update { st ->
-                    val nextChats = st.chats.map { c ->
-                        val resolved = nameMap[c.jid]
-                        val rawUser = c.jid.substringBefore('@')
-                        if (resolved != null && (c.title == rawUser || c.title == "+$rawUser" || c.title.isBlank())) {
-                            c.copy(title = resolved)
-                        } else c
-                    }
-                    st.copy(savedContacts = list, chats = nextChats)
-                }
-            }
-            "ContactResolved" -> ev.optJSONObject("chat")?.let { c ->
-                val jid = c.optString("jid")
-                val title = c.optString("title", jid.substringBefore('@'))
-                if (jid.isNotBlank()) {
-                    val resolved = Chat(
-                        jid = jid,
-                        title = title,
-                        kind = ChatKind.DM,
-                        timestamp = maxOf(c.optLong("timestamp"), System.currentTimeMillis() / 1000L),
-                        avatarSeed = FormatUtils.avatarSeedForJid(jid),
-                    )
-                    _state.update { st ->
-                        val existing = st.chats.firstOrNull { it.jid == jid }
-                        val merged = existing?.copy(title = if (existing.title.startsWith("+") || existing.title == jid.substringBefore('@')) title else existing.title) ?: resolved
-                        st.copy(chats = (st.chats.filterNot { it.jid == jid } + merged).sortedWith(compareByDescending<Chat> { it.pinned }.thenByDescending { it.timestamp }))
-                    }
-                    maybeRequestAvatar(jid)
-                    showToast("Verified on WhatsApp")
-                }
-            }
-            "ContactNotFound" -> {
-                showToast("Number +${ev.optString("phone")} is not registered on WhatsApp")
-            }
-            "MessageUpsert" -> ev.optJSONObject("message")?.let { m ->
-                val msg = parseLiveMessage(m)
-                runCatching { archiveDb.upsertMessage(msg) }
-                var chatToPersist: Chat? = null
-                _state.update { st ->
-                    val cur = st.messagesByChat[msg.chatJid].orEmpty()
-                    val isExisting = cur.any { it.id == msg.id }
-                    val nextMsgs = if (isExisting) cur.map { if (it.id == msg.id) msg else it }
-                    else (cur + msg).sortedBy { it.timestamp }
-                    val existingChat = st.chats.firstOrNull { it.jid == msg.chatJid }
-                    val preview = RichTextParser.flattenPreview(msg.body)
-                    val shouldIncUnread = !msg.fromMe && !isExisting && activeOpenChatJid != msg.chatJid
-                    val updatedChat = if (existingChat != null) {
-                        existingChat.copy(
-                            preview = if (preview.isNotBlank()) preview else existingChat.preview,
-                            previewDelivery = if (msg.fromMe) msg.delivery else existingChat.previewDelivery,
-                            timestamp = maxOf(existingChat.timestamp, msg.timestamp),
-                            unreadCount = if (shouldIncUnread) existingChat.unreadCount + 1 else existingChat.unreadCount,
-                        )
+    private fun processEventBatch(arr: JSONArray) {
+        val current = _state.value
+        val result = applyBridgeEventBatch(
+            initial = current,
+            events = arr,
+            activeOpenChatJid = activeOpenChatJid,
+            nowMs = System.currentTimeMillis(),
+            mediaCacheDir = File(context.cacheDir, "media"),
+            isDemo = current.isDemo,
+        )
+
+        // Record any captured media refs for on-demand downloads.
+        if (result.mediaRefs.isNotEmpty()) {
+            mediaRefsByMessage.putAll(result.mediaRefs)
+        }
+
+        // Persist all SQLite mutations in ONE WAL transaction.
+        if (!current.isDemo && result.hasDbMutations) {
+            runCatching {
+                archiveDb.runInTransaction {
+                    result.deletedChats.forEach { archiveDb.deleteChat(it) }
+                    result.clearedChats.forEach { (jid, keepStarred) -> archiveDb.clearChat(jid, keepStarred) }
+                    result.deletedMessages.forEach { (jid, id) -> archiveDb.deleteMessage(jid, id) }
+                    result.dirtyChats.values.forEach { archiveDb.upsertChat(it) }
+                    result.dirtyMessages.forEach { archiveDb.upsertMessage(it) }
+                    result.dirtyCalls.forEach { archiveDb.upsertCall(it) }
+                    if (result.replacedLabels != null) {
+                        archiveDb.replaceLabelsAndMappings(result.replacedLabels.first, result.replacedLabels.second)
                     } else {
-                        val kind = when {
-                            msg.chatJid.endsWith("@g.us") -> ChatKind.GROUP
-                            msg.chatJid.endsWith("@newsletter") -> ChatKind.CHANNEL
-                            else -> ChatKind.DM
+                        result.deletedLabels.forEach { archiveDb.deleteLabel(it) }
+                        result.dirtyLabels.forEach { archiveDb.upsertLabel(it) }
+                        result.dirtyChatLabels.forEach { (jid, lid, labeled) ->
+                            archiveDb.setChatLabel(jid, lid, labeled)
                         }
-                        Chat(
-                            jid = msg.chatJid,
-                            title = msg.sender?.takeIf { it.isNotBlank() } ?: msg.chatJid.substringBefore('@'),
-                            kind = kind,
-                            preview = preview,
-                            previewDelivery = if (msg.fromMe) msg.delivery else null,
-                            timestamp = msg.timestamp,
-                            unreadCount = if (shouldIncUnread) 1 else 0,
-                            metaAi = FormatUtils.isMetaAiJid(msg.chatJid),
-                            verified = FormatUtils.isMetaAiJid(msg.chatJid),
-                            avatarSeed = FormatUtils.avatarSeedForJid(msg.chatJid),
-                        )
                     }
-                    chatToPersist = updatedChat
-                    val nextChats = (st.chats.filterNot { it.jid == msg.chatJid } + updatedChat)
-                        .sortedWith(compareByDescending<Chat> { it.pinned }.thenByDescending { it.timestamp })
-                    st.copy(chats = nextChats, messagesByChat = st.messagesByChat + (msg.chatJid to nextMsgs))
+                    result.deletedQuickReplies.forEach { archiveDb.deleteQuickReply(it) }
+                    result.dirtyQuickReplies.forEach { archiveDb.upsertQuickReply(it) }
                 }
-                chatToPersist?.let { runCatching { archiveDb.upsertChat(it) } }
-            }
-            "MessageSendFailed" -> {
-                val chatJid = ev.optString("chat_jid")
-                val msgId = ev.optString("message_id")
-                _state.update { st ->
-                    val list = st.messagesByChat[chatJid].orEmpty().map {
-                        if (it.id == msgId) it.copy(delivery = DeliveryState.FAILED) else it
-                    }
-                    st.copy(messagesByChat = st.messagesByChat + (chatJid to list))
-                }
-                showToast("Message could not be delivered — check connection or verify the number is on WhatsApp")
-            }
-            "SenderNamed" -> {
-                val jid = ev.optString("sender_jid").ifBlank { ev.optString("jid") }
-                val name = ev.optString("name").trim()
-                if (jid.isNotBlank() && name.isNotBlank()) {
-                    _state.update { st ->
-                        val next = st.chats.map { c ->
-                            val rawUser = c.jid.substringBefore('@')
-                            if (c.jid == jid && (c.title == rawUser || c.title == "+$rawUser" || c.title.isBlank())) {
-                                c.copy(title = name)
-                            } else c
-                        }
-                        st.copy(chats = next)
-                    }
-                }
-            }
-            "ChatDeleted", "ChatRemoved" -> {
-                val chatJid = ev.optString("chat_jid")
-                _state.update { st ->
-                    st.copy(
-                        chats = st.chats.filterNot { it.jid == chatJid },
-                        messagesByChat = st.messagesByChat - chatJid,
-                    )
-                }
-                if (!_state.value.isDemo) runCatching { archiveDb.deleteChat(chatJid) }
-            }
-            "AvatarBytes" -> {
-                val jid = ev.optString("jid")
-                val bytesB64 = ev.optString("bytes")
-                if (jid.isNotBlank() && bytesB64.isNotBlank()) {
-                    var updated: Chat? = null
-                    _state.update { st ->
-                        val next = st.chats.map { c ->
-                            if (c.jid == jid) c.copy(photoB64 = bytesB64).also { updated = it } else c
-                        }
-                        st.copy(chats = next)
-                    }
-                    updated?.let { runCatching { archiveDb.upsertChat(it) } }
-                }
-            }
-            "ChatPhoto", "ProfilePhoto" -> {
-                val jid = ev.optString("jid")
-                val photo = ev.optString("photo")
-                if (jid.isNotBlank() && photo.isNotBlank()) {
-                    updateChat(jid) { it.copy(photoB64 = photo) }
-                }
-            }
-            "ReactionUpdate" -> {
-                val chatJid = ev.optString("chat_jid")
-                val msgId = ev.optString("message_id")
-                val emoji = ev.optString("emoji")
-                _state.update { st ->
-                    val list = st.messagesByChat[chatJid].orEmpty().map { m ->
-                        if (m.id == msgId) {
-                            val map = m.reactions.associate { it.emoji to it.count }.toMutableMap()
-                            if (emoji.isNotBlank()) map[emoji] = (map[emoji] ?: 0) + 1
-                            m.copy(reactions = map.entries.map { ReactionCount(it.key, it.value) })
-                        } else m
-                    }
-                    st.copy(messagesByChat = st.messagesByChat + (chatJid to list))
-                }
-            }
-            "PollVote" -> {
-                val chatJid = ev.optString("chat_jid")
-                val msgId = ev.optString("message_id")
-                val selected = ev.optJSONArray("selected")?.let { a -> (0 until a.length()).map { a.getInt(it) } } ?: emptyList()
-                val fromMe = ev.optBoolean("from_me")
-                _state.update { st ->
-                    val list = st.messagesByChat[chatJid].orEmpty().map { m ->
-                        if (m.id == msgId && m.content is MessageContent.Poll) {
-                            val p = m.content
-                            val opts = p.options.mapIndexed { idx, o ->
-                                if (idx in selected) o.copy(votes = o.votes + 1) else o
-                            }
-                            m.copy(content = p.copy(options = opts, myVotes = if (fromMe) selected else p.myVotes))
-                        } else m
-                    }
-                    st.copy(messagesByChat = st.messagesByChat + (chatJid to list))
-                }
-            }
-            "EventResponse" -> {
-                val chatJid = ev.optString("chat_jid")
-                val msgId = ev.optString("message_id")
-                val resp = ev.optString("response")
-                _state.update { st ->
-                    val list = st.messagesByChat[chatJid].orEmpty().map { m ->
-                        if (m.id == msgId && m.content is MessageContent.Event) {
-                            val e = m.content
-                            val next = when (resp) {
-                                "Going" -> e.copy(going = e.going + 1)
-                                "Maybe" -> e.copy(maybe = e.maybe + 1)
-                                else -> e.copy(notGoing = e.notGoing + 1)
-                            }
-                            m.copy(content = next)
-                        } else m
-                    }
-                    st.copy(messagesByChat = st.messagesByChat + (chatJid to list))
-                }
-            }
-            "GroupMembers" -> {
-                val chatJid = ev.optString("chat_jid")
-                val arr = ev.optJSONArray("members")
-                if (chatJid.isNotBlank() && arr != null) {
-                    val members = (0 until arr.length()).map { i ->
-                        val o = arr.getJSONObject(i)
-                        GroupMember(
-                            jid = o.optString("jid"),
-                            name = o.optString("name", o.optString("jid").substringBefore('@')),
-                            isAdmin = o.optBoolean("is_admin"),
-                            label = o.optString("label").ifBlank { null },
-                        )
-                    }
-                    _state.update { it.copy(groupMembers = it.groupMembers + (chatJid to members)) }
-                }
-            }
-            "GroupInviteLink" -> {
-                val chatJid = ev.optString("chat_jid")
-                val link = ev.optString("link")
-                if (chatJid.isNotBlank() && link.isNotBlank()) {
-                    _state.update { it.copy(groupInviteLinks = it.groupInviteLinks + (chatJid to link)) }
-                }
-            }
-            "JoinRequests" -> {
-                val chatJid = ev.optString("chat_jid")
-                val arr = ev.optJSONArray("requests")
-                if (chatJid.isNotBlank() && arr != null) {
-                    val reqs = (0 until arr.length()).map { i ->
-                        val o = arr.getJSONObject(i)
-                        o.optString("jid") to o.optString("name", o.optString("jid").substringBefore('@'))
-                    }
-                    _state.update { it.copy(groupJoinRequests = it.groupJoinRequests + (chatJid to reqs)) }
-                }
-            }
-            "ChatReadChanged" -> updateChat(ev.optString("chat_jid")) { it.copy(unreadCount = ev.optInt("unread_count", 0)) }
-            "PinChanged" -> updateChat(ev.optString("chat_jid")) { it.copy(pinned = ev.optBoolean("pinned")) }
-            "ArchiveChanged" -> updateChat(ev.optString("chat_jid")) { it.copy(archived = ev.optBoolean("archived")) }
-            "MuteChanged" -> updateChat(ev.optString("chat_jid")) { it.copy(muted = ev.optBoolean("muted"), muteUntil = ev.optLong("mute_until")) }
-            "LockChanged" -> updateChat(ev.optString("chat_jid")) { it.copy(locked = ev.optBoolean("locked")) }
-            "DisappearingChanged" -> updateChat(ev.optString("chat_jid")) { it.copy(disappearingSecs = ev.optInt("duration_secs")) }
-            "StarChanged" -> {
-                val chatJid = ev.optString("chat_jid")
-                val msgId = ev.optString("message_id")
-                val starred = ev.optBoolean("starred")
-                _state.update { st ->
-                    val list = st.messagesByChat[chatJid].orEmpty().map { if (it.id == msgId) it.copy(starred = starred) else it }
-                    st.copy(messagesByChat = st.messagesByChat + (chatJid to list))
-                }
-            }
-            "MessageDeletedForMe" -> {
-                val chatJid = ev.optString("chat_jid")
-                val msgId = ev.optString("message_id")
-                _state.update { st ->
-                    val list = st.messagesByChat[chatJid].orEmpty().filterNot { it.id == msgId }
-                    st.copy(messagesByChat = st.messagesByChat + (chatJid to list))
-                }
-                if (!_state.value.isDemo) runCatching { archiveDb.deleteMessage(chatJid, msgId) }
-            }
-            "MessageSent" -> {
-                val chatJid = ev.optString("chat_jid")
-                val msgId = ev.optString("message_id")
-                val echoId = ev.optString("echo_id").ifBlank { msgId }
-                _state.update { st ->
-                    val list = st.messagesByChat[chatJid].orEmpty().map {
-                        if (it.id == echoId || it.id == msgId) it.copy(id = msgId, delivery = DeliveryState.SENT) else it
-                    }
-                    st.copy(messagesByChat = st.messagesByChat + (chatJid to list))
-                }
-            }
-            "Receipt" -> {
-                val chatJid = ev.optString("chat_jid")
-                val ids = ev.optJSONArray("message_ids")?.let { a -> (0 until a.length()).map { a.getString(it) }.toSet() } ?: emptySet()
-                val ds = when (ev.optString("kind")) {
-                    "Read", "ReadSelf" -> DeliveryState.READ
-                    "Delivered", "Played", "PlayedSelf" -> DeliveryState.DELIVERED
-                    else -> DeliveryState.SENT
-                }
-                _state.update { st ->
-                    val list = st.messagesByChat[chatJid].orEmpty().map {
-                        if (it.id in ids) it.copy(delivery = ds) else it
-                    }
-                    st.copy(messagesByChat = st.messagesByChat + (chatJid to list))
-                }
-            }
-            "TypingReceived" -> {
-                val chatJid = ev.optString("chat_jid")
-                updateChat(chatJid) { it.copy(typing = ev.optBoolean("typing")) }
-            }
-            "PresenceReceived" -> {
-                val chatJid = ev.optString("chat_jid")
-                val online = ev.optBoolean("online")
-                updateChat(chatJid) { it.copy(online = online, subtitle = if (online) "online" else it.subtitle) }
-            }
-            "MessageEdited" -> {
-                val chatJid = ev.optString("chat_jid")
-                val msgId = ev.optString("message_id")
-                val body = ev.optString("new_body")
-                _state.update { st ->
-                    val list = st.messagesByChat[chatJid].orEmpty().map { if (it.id == msgId) it.copy(body = body, edited = true) else it }
-                    st.copy(messagesByChat = st.messagesByChat + (chatJid to list))
-                }
-            }
-            "MessageRevoked" -> {
-                val chatJid = ev.optString("chat_jid")
-                val msgId = ev.optString("message_id")
-                _state.update { st ->
-                    val list = st.messagesByChat[chatJid].orEmpty().map {
-                        if (it.id == msgId) it.copy(body = "This message was deleted", revoked = true, content = MessageContent.Text) else it
-                    }
-                    st.copy(messagesByChat = st.messagesByChat + (chatJid to list))
-                }
-            }
-            "ChannelsListed" -> ev.optJSONArray("channels")?.let { arr ->
-                val list = (0 until arr.length()).map { parseChannel(arr.getJSONObject(it)) }
-                _state.update { it.copy(channels = list) }
-            }
-            "ParticipatingCommunities" -> ev.optJSONArray("communities")?.let { arr ->
-                val list = (0 until arr.length()).map { i ->
-                    val o = arr.getJSONObject(i)
-                    Community(o.optString("jid"), o.optString("name", "Community"), o.optString("description"), o.optInt("participant_count"))
-                }
-                _state.update { it.copy(communities = list) }
-            }
-            "StatusReceived" -> ev.optJSONObject("status")?.let { s ->
-                val post = StatusPost(
-                    id = s.optString("id"),
-                    authorJid = s.optString("author_jid"),
-                    authorName = s.optString("author_name", s.optString("author_jid").substringBefore('@')),
-                    body = s.optString("body"),
-                    timestamp = s.optLong("timestamp"),
-                    fromMe = s.optBoolean("from_me"),
-                    backgroundArgb = if (s.isNull("background_argb")) null else s.optLong("background_argb"),
-                    thumbnailB64 = s.optString("photo_thumbnail").ifBlank { s.optString("video_thumbnail").ifBlank { null } },
-                )
-                _state.update { st -> st.copy(statuses = listOf(post) + st.statuses.filterNot { it.id == post.id }) }
-            }
-            "IncomingCall" -> _state.update {
-                it.copy(
-                    activeCall = ActiveCall(
-                        callId = ev.optString("call_id"),
-                        chatJid = ev.optString("chat_jid"),
-                        displayName = it.chats.firstOrNull { c -> c.jid == ev.optString("chat_jid") }?.title ?: ev.optString("chat_jid").substringBefore('@'),
-                        video = ev.optBoolean("video"),
-                        incoming = true,
-                        phase = CallPhase.INCOMING,
-                    ),
-                )
-            }
-            "CallChanged" -> {
-                val ph = when (ev.optString("phase")) {
-                    "Ringing" -> CallPhase.RINGING
-                    "Connecting" -> CallPhase.CONNECTING
-                    "Active" -> CallPhase.ACTIVE
-                    else -> CallPhase.ENDED
-                }
-                _state.update {
-                    if (ph == CallPhase.ENDED) it.copy(activeCall = null)
-                    else it.copy(activeCall = it.activeCall?.copy(phase = ph, seconds = ev.optInt("seconds")))
-                }
+            }.onFailure {
+                recordBug("archive", "batch_tx", it.message ?: "sqlite batch error", BugSeverity.WARNING)
             }
         }
+
+        // Persist updated settings (PrivacyState / default disappearing timer).
+        if (result.settingsChanged) {
+            runCatching { settingsStore.saveSettings(result.nextState.settings) }
+        }
+
+        // Publish ONE StateFlow update for the entire batch.
+        _state.update { result.nextState }
+
+        // Apply side effects cleanly after state commit.
+        if (result.syncActivitySeen) {
+            lastSyncActivityMs = System.currentTimeMillis()
+        }
+        result.pairedStateChange?.let { paired ->
+            if (paired) {
+                settingsStore.clearRegisteredAccount()
+                settingsStore.setSlotPaired(result.nextState.settings.activeSlot, true)
+                offlineSyncDone = false
+                lastSyncActivityMs = System.currentTimeMillis()
+                WhatsAppKeepAliveService.start(context, "Syncing your WhatsApp chats…")
+                triggerPostConnectSync()
+                startSyncKeepAliveWatchdog()
+            } else {
+                settingsStore.setSlotPaired(result.nextState.settings.activeSlot, false)
+                syncKeepAliveJob?.cancel()
+                WhatsAppKeepAliveService.stop(context)
+            }
+        }
+        result.keepAliveText?.let { text ->
+            WhatsAppKeepAliveService.start(context, text)
+        }
+        if (result.stopKeepAlive) {
+            WhatsAppKeepAliveService.stop(context)
+        }
+        if (result.offlineSyncCompleted) {
+            offlineSyncDone = true
+            // Do NOT stop keep-alive immediately on OfflineSyncCompleted: HistorySync chunks
+            // often keep arriving from the phone afterwards. Let syncKeepAliveJob settle cleanly.
+            if (!result.nextState.isSyncingHistory && (result.nextState.syncPercent == null || result.nextState.syncPercent >= 100)) {
+                WhatsAppKeepAliveService.stop(context)
+            }
+        }
+        if (result.stopSessionOnQrExpired) {
+            stopSession()
+        }
+        result.bugs.forEach { (sub, op, msg, sev) ->
+            recordBug(sub, op, msg, sev)
+        }
+        result.avatarRequests.forEach { jid ->
+            if (result.resetAvatarRequests.contains(jid)) {
+                synchronized(requestedAvatars) { requestedAvatars.remove(jid) }
+            }
+            maybeRequestAvatar(jid)
+        }
+        result.followUpCommands.forEach { cmd ->
+            sendCommand(cmd)
+        }
+        result.toasts.lastOrNull()?.let { showToast(it) }
     }
 
-    private fun parseChannel(c: JSONObject): Channel = Channel(
-        jid = c.optString("jid"),
-        name = c.optString("name"),
-        description = c.optString("description"),
-        followers = c.optLong("followers"),
-        verified = c.optBoolean("verified"),
-        role = when (c.optString("role")) {
-            "Owner" -> ChannelRole.OWNER
-            "Admin" -> ChannelRole.ADMIN
-            "Follower" -> ChannelRole.FOLLOWER
-            else -> ChannelRole.GUEST
-        },
-        muted = c.optBoolean("muted"),
-        followerMuted = c.optBoolean("follower_muted"),
-        inviteCode = c.optString("invite_code").ifBlank { null },
-        createdAt = c.optLong("created_at"),
-    )
+    internal data class BatchResult(
+        val nextState: AppState,
+        val dirtyChats: Map<String, Chat> = emptyMap(),
+        val deletedChats: Set<String> = emptySet(),
+        val clearedChats: List<Pair<String, Boolean>> = emptyList(),
+        val dirtyMessages: List<Message> = emptyList(),
+        val deletedMessages: List<Pair<String, String>> = emptyList(),
+        val dirtyCalls: List<CallLogEntry> = emptyList(),
+        val dirtyLabels: List<ChatLabel> = emptyList(),
+        val deletedLabels: Set<String> = emptySet(),
+        val dirtyChatLabels: List<Triple<String, String, Boolean>> = emptyList(),
+        val replacedLabels: Pair<List<ChatLabel>, List<Pair<String, String>>>? = null,
+        val dirtyQuickReplies: List<QuickReply> = emptyList(),
+        val deletedQuickReplies: Set<String> = emptySet(),
+        val mediaRefs: Map<Pair<String, String>, JSONObject> = emptyMap(),
+        val settingsChanged: Boolean = false,
+        val syncActivitySeen: Boolean = false,
+        val pairedStateChange: Boolean? = null,
+        val keepAliveText: String? = null,
+        val stopKeepAlive: Boolean = false,
+        val offlineSyncCompleted: Boolean = false,
+        val stopSessionOnQrExpired: Boolean = false,
+        val avatarRequests: Set<String> = emptySet(),
+        val resetAvatarRequests: Set<String> = emptySet(),
+        val followUpCommands: List<JSONObject> = emptyList(),
+        val bugs: List<BatchBug> = emptyList(),
+        val toasts: List<String> = emptyList(),
+    ) {
+        val hasDbMutations: Boolean
+            get() = dirtyChats.isNotEmpty() || deletedChats.isNotEmpty() || clearedChats.isNotEmpty() ||
+                dirtyMessages.isNotEmpty() || deletedMessages.isNotEmpty() || dirtyCalls.isNotEmpty() ||
+                dirtyLabels.isNotEmpty() || deletedLabels.isNotEmpty() || dirtyChatLabels.isNotEmpty() ||
+                replacedLabels != null || dirtyQuickReplies.isNotEmpty() || deletedQuickReplies.isNotEmpty()
+    }
 
-    private fun parseLiveMessage(m: JSONObject): Message {
-        val k = m.optJSONObject("kind")
-        val content: MessageContent = when (k?.optString("kind")) {
-            "Poll" -> {
-                val opts = k.optJSONArray("options")?.let { a ->
-                    (0 until a.length()).map { i ->
-                        val o = a.getJSONObject(i)
-                        PollOption(o.optString("label"), o.optInt("votes"))
-                    }
-                }.orEmpty()
-                val mv = k.optJSONArray("my_votes")?.let { a -> (0 until a.length()).map { a.getInt(it) } }.orEmpty()
-                MessageContent.Poll(k.optString("question"), opts, k.optBoolean("multiple"), mv)
-            }
-            "Event" -> MessageContent.Event(
-                name = k.optString("name"),
-                description = k.optString("description"),
-                startTime = k.optLong("start_time"),
-                endTime = k.optLong("end_time"),
-                location = k.optString("location"),
-                joinLink = k.optString("join_link"),
-                scheduledCall = k.optBoolean("scheduled_call"),
-                extraGuests = k.optBoolean("extra_guests"),
-                canceled = k.optBoolean("canceled"),
-                going = k.optInt("going"),
-                maybe = k.optInt("maybe"),
-                notGoing = k.optInt("not_going"),
-            )
-            "Location" -> MessageContent.Location(k.optString("name"), k.optDouble("latitude"), k.optDouble("longitude"))
-            "Contact" -> MessageContent.Contact(k.optString("name"), k.optString("phone"))
-            "Order" -> MessageContent.Order(k.optString("order_id"), k.optString("token"), k.optInt("item_count"), k.optLong("total_amount_1000"), k.optString("currency"), k.optString("status"))
-            "Product" -> MessageContent.Product(k.optString("title"), k.optString("description"), if (k.isNull("price_amount_1000")) null else k.optLong("price_amount_1000"), k.optString("currency"))
-            "Media" -> MessageContent.Media(
-                mediaKind = runCatching { MediaKind.valueOf(k.optString("media", "DOCUMENT").uppercase()) }.getOrDefault(MediaKind.DOCUMENT),
-                caption = k.optString("caption"),
-                seconds = k.optInt("seconds"),
-                sizeBytes = k.optLong("size_bytes"),
-                fileName = m.optString("document_name").ifBlank { null },
-                pageCount = if (m.isNull("document_page_count")) null else m.optInt("document_page_count"),
-                width = if (m.isNull("video_width")) null else m.optInt("video_width"),
-                height = if (m.isNull("video_height")) null else m.optInt("video_height"),
-            )
-            "Notice" -> MessageContent.Notice(
-                when (k.optString("notice")) {
-                    "Business" -> NoticeKind.BUSINESS
-                    "MetaAi" -> NoticeKind.META_AI
-                    "OneTimeCode" -> NoticeKind.ONE_TIME_CODE
-                    else -> NoticeKind.ENCRYPTION
-                },
-            )
-            "Unsupported" -> MessageContent.Unsupported(k.optString("label"))
-            "Unavailable" -> MessageContent.Unavailable
-            "Other" -> MessageContent.Other(k.optString("label"))
-            else -> MessageContent.Text
+    internal data class BatchBug(val subsystem: String, val operation: String, val message: String, val severity: BugSeverity)
+
+    companion object {
+        internal fun isRawTitle(title: String, jid: String): Boolean {
+            val t = title.trim()
+            if (t.isEmpty()) return true
+            val user = jid.substringBefore('@')
+            return t == user || t == "+$user" || t == jid
         }
-        val reactions = m.optJSONArray("reactions")?.let { a ->
-            (0 until a.length()).map { i ->
-                val r = a.getJSONObject(i)
-                ReactionCount(r.optString("emoji"), r.optInt("count"))
+
+        private fun sortChats(chats: Collection<Chat>): List<Chat> =
+            chats.sortedWith(compareByDescending<Chat> { it.pinned }.thenByDescending { it.timestamp })
+
+        private fun saveMediaBytes(mediaCacheDir: File?, chatJid: String, messageId: String, ext: String, b64: String): String? {
+            if (mediaCacheDir == null || b64.isBlank()) return null
+            return runCatching {
+                mediaCacheDir.mkdirs()
+                val safeId = messageId.replace(Regex("[^A-Za-z0-9_-]"), "_").take(64)
+                val outFile = File(mediaCacheDir, "${chatJid.hashCode()}_${safeId}.$ext")
+                val bytes = Base64.decode(b64, Base64.DEFAULT)
+                outFile.writeBytes(bytes)
+                outFile.absolutePath
+            }.getOrNull()
+        }
+
+        private fun decodeWaveform(b64: String?): List<Float> {
+            if (b64.isNullOrBlank()) return emptyList()
+            return runCatching {
+                val bytes = Base64.decode(b64, Base64.DEFAULT)
+                bytes.map { ((it.toInt() and 0xFF) / 255f).coerceIn(0.05f, 1f) }
+            }.getOrDefault(emptyList())
+        }
+
+        internal fun applyBridgeEventBatch(
+            initial: AppState,
+            events: JSONArray,
+            activeOpenChatJid: String? = null,
+            nowMs: Long = System.currentTimeMillis(),
+            mediaCacheDir: File? = null,
+            isDemo: Boolean = false,
+        ): BatchResult {
+            var st = initial
+            val chatsByJid = LinkedHashMap<String, Chat>(initial.chats.size + 16)
+            initial.chats.forEach { chatsByJid[it.jid] = it }
+            var chatsDirtySort = false
+
+            val msgsByChat = HashMap<String, MutableList<Message>>(initial.messagesByChat.size + 8)
+            val dirtyMsgChats = mutableSetOf<String>()
+
+            fun getMsgs(chatJid: String): MutableList<Message> =
+                msgsByChat.getOrPut(chatJid) { st.messagesByChat[chatJid].orEmpty().toMutableList() }
+
+            val callsById = LinkedHashMap<String, CallLogEntry>()
+            initial.calls.forEach { callsById[it.id] = it }
+            var callsChanged = false
+
+            val labelsById = LinkedHashMap<String, ChatLabel>()
+            initial.labels.forEach { labelsById[it.id] = it }
+            var labelsChanged = false
+
+            val quickRepliesById = LinkedHashMap<String, QuickReply>()
+            initial.quickReplies.forEach { quickRepliesById[it.id] = it }
+            var quickRepliesChanged = false
+
+            val channelsByJid = LinkedHashMap<String, Channel>()
+            initial.channels.forEach { channelsByJid[it.jid] = it }
+            var channelsChanged = false
+
+            val communitiesByJid = LinkedHashMap<String, Community>()
+            initial.communities.forEach { communitiesByJid[it.jid] = it }
+            var communitiesChanged = false
+
+            val statusesList = initial.statuses.toMutableList()
+            var statusesChanged = false
+
+            val dirtyChats = LinkedHashMap<String, Chat>()
+            val deletedChats = LinkedHashSet<String>()
+            val clearedChats = ArrayList<Pair<String, Boolean>>()
+            val dirtyMessages = ArrayList<Message>()
+            val deletedMessages = ArrayList<Pair<String, String>>()
+            val dirtyCalls = ArrayList<CallLogEntry>()
+            val dirtyLabels = ArrayList<ChatLabel>()
+            val deletedLabels = LinkedHashSet<String>()
+            val dirtyChatLabels = ArrayList<Triple<String, String, Boolean>>()
+            var replacedLabels: Pair<List<ChatLabel>, List<Pair<String, String>>>? = null
+            val dirtyQuickReplies = ArrayList<QuickReply>()
+            val deletedQuickReplies = LinkedHashSet<String>()
+            val mediaRefs = HashMap<Pair<String, String>, JSONObject>()
+
+            var settingsChanged = false
+            var syncActivitySeen = false
+            var pairedStateChange: Boolean? = null
+            var keepAliveText: String? = null
+            var stopKeepAlive = false
+            var offlineSyncCompleted = false
+            var stopSessionOnQrExpired = false
+
+            val avatarRequests = LinkedHashSet<String>()
+            val resetAvatarRequests = LinkedHashSet<String>()
+            val followUpCommands = ArrayList<JSONObject>()
+            val bugs = ArrayList<BatchBug>()
+            val toasts = ArrayList<String>()
+
+            fun markChatDirty(c: Chat) {
+                chatsByJid[c.jid] = c
+                dirtyChats[c.jid] = c
+                chatsDirtySort = true
             }
-        }.orEmpty()
-        val thumb = m.optString("photo_thumbnail").ifBlank { m.optString("video_thumbnail").ifBlank { m.optString("sticker_thumbnail").ifBlank { null } } }
-        return Message(
-            id = m.optString("id"),
-            chatJid = m.optString("chat_jid"),
-            serverId = if (m.isNull("server_id")) null else m.optLong("server_id"),
-            sender = m.optString("sender").ifBlank { null },
-            senderJid = m.optString("sender_jid").ifBlank { null },
-            body = m.optString("body"),
-            timestamp = m.optLong("timestamp"),
-            fromMe = m.optBoolean("from_me"),
-            content = content,
-            delivery = m.optString("delivery").ifBlank { null }?.let { runCatching { DeliveryState.valueOf(it.uppercase()) }.getOrNull() },
-            reactions = reactions,
-            myReaction = m.optString("my_reaction").ifBlank { null },
-            viewsCount = if (m.isNull("views_count")) null else m.optLong("views_count"),
-            quotedId = m.optString("quoted_id").ifBlank { null },
-            quotedSender = m.optString("quoted_sender").ifBlank { null },
-            quotedBody = m.optString("quoted_body").ifBlank { null },
-            edited = m.optBoolean("edited"),
-            forwarded = m.optBoolean("forwarded"),
-            forwardingScore = m.optInt("forwarding_score"),
-            starred = m.optBoolean("starred"),
-            pinned = m.optBoolean("pinned"),
-            viewOnce = m.optBoolean("view_once"),
-            expiresAt = m.optLong("expires_at"),
-            thumbnailB64 = thumb,
-            commentParentId = m.optString("comment_parent_id").ifBlank { null },
+
+            fun updateChatLocal(jid: String, persist: Boolean = false, fn: (Chat) -> Chat) {
+                val existing = chatsByJid[jid] ?: return
+                val updated = fn(existing)
+                if (updated != existing) {
+                    chatsByJid[jid] = updated
+                    chatsDirtySort = true
+                    if (persist) dirtyChats[jid] = updated
+                }
+            }
+
+            fun resolveName(jid: String): String {
+                val chatTitle = chatsByJid[jid]?.title
+                if (!chatTitle.isNullOrBlank() && !isRawTitle(chatTitle, jid)) return chatTitle
+                val saved = st.savedContacts.firstOrNull { it.first == jid }?.second
+                if (!saved.isNullOrBlank()) return saved
+                val user = jid.substringBefore('@')
+                return if (user.all { it.isDigit() } && user.isNotEmpty()) "+$user" else user
+            }
+
+            fun upsertMediaLocalPath(chatJid: String, msgId: String, localPath: String) {
+                val list = getMsgs(chatJid)
+                val idx = list.indexOfFirst { it.id == msgId }
+                if (idx >= 0) {
+                    val m = list[idx]
+                    val mc = m.content as? MessageContent.Media ?: return
+                    val updated = m.copy(content = mc.copy(localPath = localPath))
+                    list[idx] = updated
+                    dirtyMsgChats.add(chatJid)
+                    dirtyMessages.add(updated)
+                }
+            }
+
+            for (i in 0 until events.length()) {
+                val ev = runCatching { events.getJSONObject(i) }.getOrNull() ?: continue
+                val evType = ev.optString("type")
+                runCatching {
+                    when (evType) {
+                        "QrCode" -> {
+                            val payload = ev.optString("payload")
+                            val mat = ev.optJSONObject("matrix")?.let {
+                                QrMatrix(it.optInt("size"), it.optString("modules"))
+                            }
+                            st = st.copy(
+                                whatsappServerReady = true,
+                                connectPhase = if (st.isRequestingPairCode || !st.pairCode.isNullOrBlank()) ConnectPhase.PHONE else ConnectPhase.QR,
+                                qrPayload = payload,
+                                qrMatrix = mat,
+                                qrReceivedAtMs = nowMs,
+                                qrExpired = false,
+                                connectionStatusDetail = null,
+                            )
+                        }
+                        "QrExpired" -> {
+                            val hasActivePairFlow = !st.pairCode.isNullOrBlank() || st.isRequestingPairCode
+                            st = st.copy(
+                                qrExpired = true,
+                                whatsappServerReady = if (hasActivePairFlow) st.whatsappServerReady else false,
+                            )
+                            if (!hasActivePairFlow) stopSessionOnQrExpired = true
+                        }
+                        "PairCode" -> {
+                            val code = ev.optString("code")
+                            st = st.copy(
+                                whatsappServerReady = true,
+                                connectPhase = ConnectPhase.PHONE,
+                                pairCode = code,
+                                isRequestingPairCode = false,
+                                pairError = null,
+                                connectionStatusDetail = null,
+                            )
+                            if (code.isNotBlank()) {
+                                keepAliveText = "Enter code $code in WhatsApp → Linked devices"
+                            }
+                        }
+                        "PasskeyConfirmation" -> {
+                            st = st.copy(
+                                whatsappServerReady = true,
+                                connectPhase = ConnectPhase.PASSKEY,
+                                passkeyCode = ev.optString("code"),
+                            )
+                        }
+                        "PasskeyFailed" -> {
+                            val msg = ev.optString("message", "Passkey verification failed")
+                            st = st.copy(isRequestingPairCode = false, pairError = msg)
+                            if (!st.isLinked) stopKeepAlive = true
+                            toasts += msg
+                        }
+                        "Connected" -> {
+                            pairedStateChange = true
+                            syncActivitySeen = true
+                            st = st.copy(
+                                whatsappServerReady = true,
+                                isLinked = true,
+                                isLocalOnly = false,
+                                hasSavedSession = true,
+                                isRequestingPairCode = false,
+                                pairError = null,
+                                connectionStatusDetail = null,
+                                connectionBanner = ConnectionBannerState.ONLINE,
+                                isSyncingHistory = true,
+                            )
+                        }
+                        "LoggedOut" -> {
+                            pairedStateChange = false
+                            st = st.copy(
+                                whatsappServerReady = false,
+                                isLinked = false,
+                                isLocalOnly = false,
+                                hasSavedSession = false,
+                                isSyncingHistory = false,
+                                syncPercent = null,
+                                isRequestingPairCode = false,
+                                pairCode = null,
+                                connectPhase = ConnectPhase.PHONE,
+                                qrPayload = null,
+                                qrMatrix = null,
+                                qrReceivedAtMs = 0L,
+                            )
+                        }
+                        "AccountRestricted" -> toasts += "WhatsApp temporarily restricted sending on this account."
+                        "MetaAiOffered" -> st = st.copy(metaAiOfferedJid = ev.optString("chat_jid").ifBlank { st.metaAiOfferedJid })
+                        "ConnectionLost" -> {
+                            val reason = ev.optString("reason").ifBlank { null }
+                            st = st.copy(
+                                whatsappServerReady = false,
+                                connectionStatusDetail = reason,
+                                connectionBanner = ConnectionBannerState.RECONNECTING,
+                            )
+                        }
+                        "SyncProgress" -> {
+                            val pct = if (ev.isNull("percent")) null else ev.optInt("percent")
+                            syncActivitySeen = true
+                            st = st.copy(
+                                syncPercent = pct,
+                                isSyncingHistory = pct == null || pct < 100,
+                            )
+                            if (pct != null && pct < 100) {
+                                keepAliveText = "Syncing WhatsApp chats… $pct%"
+                            }
+                        }
+                        "SyncCompleted" -> {
+                            offlineSyncCompleted = true
+                            st = st.copy(connectionBanner = ConnectionBannerState.ONLINE)
+                        }
+                        "SyncInterrupted" -> st = st.copy(connectionBanner = ConnectionBannerState.SYNC_PAUSED)
+                        "TemporaryBan" -> st = st.copy(connectionBanner = ConnectionBannerState.BANNED)
+                        "Crashed" -> {
+                            val summary = ev.optString("summary", "Backend restarted")
+                            bugs += BatchBug("backend", "crash", summary, BugSeverity.CRITICAL)
+                            if (!st.isLinked) stopKeepAlive = true
+                            st = st.copy(
+                                connectionBanner = ConnectionBannerState.CRASHED,
+                                isRequestingPairCode = false,
+                                pairError = summary,
+                            )
+                        }
+                        "Error" -> {
+                            val msg = ev.optString("message", "Unknown error")
+                            bugs += BatchBug("backend", "error", msg, BugSeverity.ERROR)
+                            if (!st.isLinked) stopKeepAlive = true
+                            st = st.copy(isRequestingPairCode = false, pairError = msg)
+                            toasts += msg
+                        }
+                        "OwnProfile" -> ev.optJSONObject("profile")?.let { p ->
+                            st = st.copy(
+                                ownProfile = OwnProfileState(
+                                    name = p.optString("name", st.ownProfile.name),
+                                    jid = p.optString("jid"),
+                                    lid = p.optString("lid"),
+                                    about = p.optString("about"),
+                                    username = p.optString("username").ifBlank { null },
+                                    photoB64 = p.optString("photo").ifBlank { st.ownProfile.photoB64 },
+                                ),
+                            )
+                        }
+                        "ChatUpsert" -> ev.optJSONObject("chat")?.let { c ->
+                            syncActivitySeen = true
+                            val jid = c.optString("jid")
+                            if (jid.isNotBlank()) {
+                                val kind = when (c.optString("kind")) {
+                                    "Group" -> ChatKind.GROUP
+                                    "Channel" -> ChatKind.CHANNEL
+                                    "Broadcast" -> ChatKind.BROADCAST
+                                    else -> ChatKind.DM
+                                }
+                                val existing = chatsByJid[jid]
+                                val incomingTitle = c.optString("title", jid.substringBefore('@'))
+                                val incomingPreview = RichTextParser.flattenPreview(c.optString("preview"))
+                                val incomingPreviewSender = c.optString("preview_sender").ifBlank { null }
+                                val incomingTs = c.optLong("timestamp")
+                                val incomingUnread = c.optInt("unread")
+                                val unreadReported = c.optBoolean("unread_reported")
+                                val newChat = Chat(
+                                    jid = jid,
+                                    title = if (existing != null && !isRawTitle(existing.title, jid) && isRawTitle(incomingTitle, jid)) existing.title else incomingTitle,
+                                    kind = kind,
+                                    subtitle = existing?.subtitle.orEmpty(),
+                                    preview = if (incomingPreview.isBlank() && existing != null && existing.preview.isNotBlank()) existing.preview else incomingPreview,
+                                    previewSender = incomingPreviewSender ?: existing?.previewSender,
+                                    previewDelivery = existing?.previewDelivery,
+                                    timestamp = maxOf(existing?.timestamp ?: 0L, incomingTs),
+                                    unreadCount = if (unreadReported || incomingUnread > 0) incomingUnread else (existing?.unreadCount ?: 0),
+                                    mentionCount = existing?.mentionCount ?: 0,
+                                    archived = (existing?.archived == true) || c.optBoolean("archived"),
+                                    locked = (existing?.locked == true) || c.optBoolean("locked"),
+                                    pinned = (existing?.pinned == true) || c.optBoolean("pinned"),
+                                    muted = (existing?.muted == true) || c.optBoolean("muted"),
+                                    muteUntil = maxOf(existing?.muteUntil ?: 0L, c.optLong("mute_until")),
+                                    favorite = existing?.favorite ?: false,
+                                    blocked = existing?.blocked ?: false,
+                                    saved = existing?.saved ?: false,
+                                    about = existing?.about,
+                                    username = existing?.username,
+                                    photoB64 = existing?.photoB64,
+                                    disappearingSecs = if (c.optInt("ephemeral_secs") > 0) c.optInt("ephemeral_secs") else (existing?.disappearingSecs ?: 0),
+                                    parentJid = c.optString("parent_jid").ifBlank { existing?.parentJid },
+                                    isParent = c.optBoolean("is_parent") || (existing?.isParent == true),
+                                    metaAi = FormatUtils.isMetaAiJid(jid),
+                                    verified = FormatUtils.isMetaAiJid(jid) || (existing?.verified == true),
+                                    own = existing?.own ?: false,
+                                    labelIds = existing?.labelIds ?: emptySet(),
+                                    draft = existing?.draft.orEmpty(),
+                                    avatarSeed = FormatUtils.avatarSeedForJid(jid),
+                                )
+                                markChatDirty(newChat)
+                                if (newChat.photoB64.isNullOrBlank()) avatarRequests += jid
+                            }
+                        }
+                        "ChatRenamed" -> {
+                            val jid = ev.optString("chat_jid")
+                            val title = ev.optString("title").trim()
+                            val authoritative = ev.optBoolean("authoritative", true)
+                            if (jid.isNotBlank() && title.isNotBlank()) {
+                                updateChatLocal(jid, persist = true) { c ->
+                                    if (authoritative || isRawTitle(c.title, jid)) c.copy(title = title) else c
+                                }
+                            }
+                        }
+                        "SavedContacts" -> ev.optJSONArray("contacts")?.let { arr ->
+                            val list = mutableListOf<Pair<String, String>>()
+                            val nameMap = mutableMapOf<String, String>()
+                            for (j in 0 until arr.length()) {
+                                val o = arr.getJSONObject(j)
+                                val jid = o.optString("jid")
+                                val name = o.optString("name").trim()
+                                if (jid.isNotBlank() && name.isNotBlank()) {
+                                    list += jid to name
+                                    nameMap[jid] = name
+                                    o.optJSONArray("alt_jids")?.let { alts ->
+                                        for (a in 0 until alts.length()) {
+                                            val alt = alts.optString(a)
+                                            if (alt.isNotBlank()) nameMap[alt] = name
+                                        }
+                                    }
+                                }
+                            }
+                            nameMap.forEach { (jid, resolved) ->
+                                updateChatLocal(jid, persist = true) { c ->
+                                    if (isRawTitle(c.title, jid)) c.copy(title = resolved, saved = true) else c.copy(saved = true)
+                                }
+                            }
+                            st = st.copy(savedContacts = list)
+                        }
+                        "ContactResolved" -> ev.optJSONObject("chat")?.let { c ->
+                            val jid = c.optString("jid")
+                            val title = c.optString("title", jid.substringBefore('@'))
+                            if (jid.isNotBlank()) {
+                                val existing = chatsByJid[jid]
+                                val merged = existing?.copy(
+                                    title = if (isRawTitle(existing.title, jid)) title else existing.title,
+                                ) ?: Chat(
+                                    jid = jid,
+                                    title = title,
+                                    kind = ChatKind.DM,
+                                    timestamp = maxOf(c.optLong("timestamp"), nowMs / 1000L),
+                                    avatarSeed = FormatUtils.avatarSeedForJid(jid),
+                                )
+                                markChatDirty(merged)
+                                avatarRequests += jid
+                                toasts += "Verified on WhatsApp"
+                            }
+                        }
+                        "ContactNotFound" -> toasts += "Number +${ev.optString("phone")} is not registered on WhatsApp"
+                        "ContactInfo" -> {
+                            val jid = ev.optString("chat_jid")
+                            val info = ev.optJSONObject("info")
+                            if (jid.isNotBlank() && info != null) {
+                                val about = info.optString("about").ifBlank { null }
+                                val username = info.optString("username").ifBlank { null }
+                                val verifiedName = info.optString("verified_name").ifBlank { null }
+                                val isBiz = info.optBoolean("is_business")
+                                updateChatLocal(jid, persist = true) { c ->
+                                    c.copy(
+                                        about = about ?: c.about,
+                                        username = username ?: c.username,
+                                        verified = c.verified || isBiz || verifiedName != null,
+                                        title = if (verifiedName != null && isRawTitle(c.title, jid)) verifiedName else c.title,
+                                    )
+                                }
+                            }
+                        }
+                        "ContactAbout" -> {
+                            val jid = ev.optString("chat_jid")
+                            val about = ev.optString("about").ifBlank { null }
+                            if (jid.isNotBlank() && about != null) {
+                                updateChatLocal(jid, persist = true) { it.copy(about = about) }
+                            }
+                        }
+                        "MessageUpsert" -> ev.optJSONObject("message")?.let { m ->
+                            syncActivitySeen = true
+                            val msg = parseLiveMessage(m)
+                            if (msg.chatJid.isNotBlank() && msg.id.isNotBlank()) {
+                                val refObj = JSONObject()
+                                listOf("photo_ref", "voice_ref", "video_ref", "sticker_ref", "document_ref", "poster_ref").forEach { key ->
+                                    m.optJSONObject(key)?.let { refObj.put(key, it) }
+                                }
+                                if (refObj.length() > 0) {
+                                    mediaRefs[msg.chatJid to msg.id] = refObj
+                                }
+                                val list = getMsgs(msg.chatJid)
+                                val idx = list.indexOfFirst { it.id == msg.id }
+                                val isExisting = idx >= 0
+                                val mergedMsg = if (isExisting) {
+                                    val old = list[idx]
+                                    val oldMedia = old.content as? MessageContent.Media
+                                    val newMedia = msg.content as? MessageContent.Media
+                                    val content = if (newMedia != null && newMedia.localPath == null && oldMedia?.localPath != null) {
+                                        newMedia.copy(localPath = oldMedia.localPath)
+                                    } else msg.content
+                                    msg.copy(
+                                        content = content,
+                                        thumbnailB64 = msg.thumbnailB64 ?: old.thumbnailB64,
+                                        starred = msg.starred || old.starred,
+                                        pinned = msg.pinned || old.pinned,
+                                        kept = msg.kept || old.kept,
+                                    )
+                                } else msg
+                                if (isExisting) list[idx] = mergedMsg else list += mergedMsg
+                                dirtyMsgChats.add(msg.chatJid)
+                                dirtyMessages += mergedMsg
+
+                                val fromHistory = m.optBoolean("from_history", false)
+                                val existingChat = chatsByJid[msg.chatJid]
+                                val preview = RichTextParser.flattenPreview(mergedMsg.body)
+                                val shouldIncUnread = !fromHistory && !mergedMsg.fromMe && !isExisting && activeOpenChatJid != mergedMsg.chatJid
+                                val updatedChat = if (existingChat != null) {
+                                    val newerOrEqual = mergedMsg.timestamp >= existingChat.timestamp
+                                    existingChat.copy(
+                                        preview = if (newerOrEqual && preview.isNotBlank()) preview else existingChat.preview,
+                                        previewDelivery = if (newerOrEqual && mergedMsg.fromMe) mergedMsg.delivery else existingChat.previewDelivery,
+                                        timestamp = maxOf(existingChat.timestamp, mergedMsg.timestamp),
+                                        unreadCount = if (shouldIncUnread) existingChat.unreadCount + 1 else existingChat.unreadCount,
+                                    )
+                                } else {
+                                    val kind = when {
+                                        mergedMsg.chatJid.endsWith("@g.us") -> ChatKind.GROUP
+                                        mergedMsg.chatJid.endsWith("@newsletter") -> ChatKind.CHANNEL
+                                        else -> ChatKind.DM
+                                    }
+                                    Chat(
+                                        jid = mergedMsg.chatJid,
+                                        title = mergedMsg.sender?.takeIf { it.isNotBlank() } ?: mergedMsg.chatJid.substringBefore('@'),
+                                        kind = kind,
+                                        preview = preview,
+                                        previewDelivery = if (mergedMsg.fromMe) mergedMsg.delivery else null,
+                                        timestamp = mergedMsg.timestamp,
+                                        unreadCount = if (shouldIncUnread) 1 else 0,
+                                        metaAi = FormatUtils.isMetaAiJid(mergedMsg.chatJid),
+                                        verified = FormatUtils.isMetaAiJid(mergedMsg.chatJid),
+                                        avatarSeed = FormatUtils.avatarSeedForJid(mergedMsg.chatJid),
+                                    )
+                                }
+                                markChatDirty(updatedChat)
+                            }
+                        }
+                        "MessageUnavailable" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val msgId = ev.optString("message_id")
+                            if (chatJid.isNotBlank() && msgId.isNotBlank()) {
+                                val list = getMsgs(chatJid)
+                                if (list.none { it.id == msgId }) {
+                                    val msg = Message(
+                                        id = msgId,
+                                        chatJid = chatJid,
+                                        senderJid = ev.optString("sender_jid").ifBlank { null },
+                                        body = "Waiting for this message. This may take a while.",
+                                        timestamp = ev.optLong("timestamp"),
+                                        fromMe = ev.optBoolean("from_me"),
+                                        content = MessageContent.Unavailable,
+                                    )
+                                    list += msg
+                                    dirtyMsgChats.add(chatJid)
+                                    dirtyMessages += msg
+                                }
+                            }
+                        }
+                        "MessageSendFailed" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val msgId = ev.optString("message_id")
+                            val list = getMsgs(chatJid)
+                            val idx = list.indexOfFirst { it.id == msgId }
+                            if (idx >= 0) {
+                                list[idx] = list[idx].copy(delivery = DeliveryState.FAILED)
+                                dirtyMsgChats.add(chatJid)
+                                dirtyMessages += list[idx]
+                            }
+                            toasts += "Message could not be delivered — check connection or verify the number is on WhatsApp"
+                        }
+                        "SenderNamed" -> {
+                            val jid = ev.optString("sender_jid").ifBlank { ev.optString("jid") }
+                            val name = ev.optString("name").trim()
+                            if (jid.isNotBlank() && name.isNotBlank()) {
+                                updateChatLocal(jid, persist = true) { c ->
+                                    if (isRawTitle(c.title, jid)) c.copy(title = name) else c
+                                }
+                            }
+                        }
+                        "ChatDeleted", "ChatRemoved" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            if (chatJid.isNotBlank()) {
+                                chatsByJid.remove(chatJid)
+                                dirtyChats.remove(chatJid)
+                                msgsByChat.remove(chatJid)
+                                dirtyMsgChats.remove(chatJid)
+                                deletedChats += chatJid
+                                chatsDirtySort = true
+                            }
+                        }
+                        "ChatCleared" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val deleteStarred = ev.optBoolean("delete_starred", false)
+                            val boundTs = if (ev.isNull("last_message_timestamp")) null else ev.optLong("last_message_timestamp")
+                            if (chatJid.isNotBlank()) {
+                                val list = getMsgs(chatJid)
+                                list.removeAll { m ->
+                                    val starredKeep = !deleteStarred && m.starred
+                                    val afterBound = boundTs != null && boundTs > 0L && m.timestamp > boundTs
+                                    !starredKeep && !afterBound
+                                }
+                                dirtyMsgChats.add(chatJid)
+                                clearedChats += chatJid to !deleteStarred
+                                updateChatLocal(chatJid, persist = true) { it.copy(preview = list.lastOrNull()?.body.orEmpty()) }
+                            }
+                        }
+                        "AvatarBytes" -> {
+                            val jid = ev.optString("jid")
+                            val bytesB64 = ev.optString("bytes")
+                            if (jid.isNotBlank() && bytesB64.isNotBlank()) {
+                                updateChatLocal(jid, persist = true) { it.copy(photoB64 = bytesB64) }
+                            }
+                        }
+                        "AvatarChanged" -> {
+                            val jid = ev.optString("jid")
+                            if (jid.isNotBlank()) {
+                                resetAvatarRequests += jid
+                                avatarRequests += jid
+                            }
+                        }
+                        "ChatPhoto", "ProfilePhoto" -> {
+                            val jid = ev.optString("jid")
+                            val photo = ev.optString("photo")
+                            if (jid.isNotBlank() && photo.isNotBlank()) {
+                                updateChatLocal(jid, persist = true) { it.copy(photoB64 = photo) }
+                            }
+                        }
+                        "PhotoBytes" -> saveMediaBytes(mediaCacheDir, ev.optString("chat_jid"), ev.optString("message_id"), "jpg", ev.optString("bytes"))?.let {
+                            upsertMediaLocalPath(ev.optString("chat_jid"), ev.optString("message_id"), it)
+                        }
+                        "VoiceBytes" -> saveMediaBytes(mediaCacheDir, ev.optString("chat_jid"), ev.optString("message_id"), "ogg", ev.optString("bytes"))?.let {
+                            upsertMediaLocalPath(ev.optString("chat_jid"), ev.optString("message_id"), it)
+                        }
+                        "VideoBytes" -> saveMediaBytes(mediaCacheDir, ev.optString("chat_jid"), ev.optString("message_id"), "mp4", ev.optString("bytes"))?.let {
+                            upsertMediaLocalPath(ev.optString("chat_jid"), ev.optString("message_id"), it)
+                        }
+                        "StickerBytes" -> saveMediaBytes(mediaCacheDir, ev.optString("chat_jid"), ev.optString("message_id"), "webp", ev.optString("bytes"))?.let {
+                            upsertMediaLocalPath(ev.optString("chat_jid"), ev.optString("message_id"), it)
+                        }
+                        "VideoPosterBytes" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val msgId = ev.optString("message_id")
+                            val b64 = ev.optString("bytes")
+                            if (chatJid.isNotBlank() && msgId.isNotBlank() && b64.isNotBlank()) {
+                                val list = getMsgs(chatJid)
+                                val idx = list.indexOfFirst { it.id == msgId }
+                                if (idx >= 0) {
+                                    list[idx] = list[idx].copy(thumbnailB64 = b64)
+                                    dirtyMsgChats.add(chatJid)
+                                    dirtyMessages += list[idx]
+                                }
+                            }
+                        }
+                        "VideoReady", "MediaSaved" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val msgId = ev.optString("message_id")
+                            val path = ev.optString("path")
+                            if (chatJid.isNotBlank() && msgId.isNotBlank() && path.isNotBlank()) {
+                                upsertMediaLocalPath(chatJid, msgId, path)
+                            }
+                        }
+                        "ReactionUpdate" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val msgId = ev.optString("message_id")
+                            val emoji = ev.optString("emoji")
+                            val list = getMsgs(chatJid)
+                            val idx = list.indexOfFirst { it.id == msgId }
+                            if (idx >= 0) {
+                                val m = list[idx]
+                                val map = m.reactions.associate { it.emoji to it.count }.toMutableMap()
+                                if (emoji.isNotBlank()) map[emoji] = (map[emoji] ?: 0) + 1
+                                list[idx] = m.copy(reactions = map.entries.map { ReactionCount(it.key, it.value) })
+                                dirtyMsgChats.add(chatJid)
+                                dirtyMessages += list[idx]
+                            }
+                        }
+                        "PollVote" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val msgId = ev.optString("message_id")
+                            val selected = ev.optJSONArray("selected")?.let { a -> (0 until a.length()).map { a.getInt(it) } } ?: emptyList()
+                            val fromMe = ev.optBoolean("from_me")
+                            val list = getMsgs(chatJid)
+                            val idx = list.indexOfFirst { it.id == msgId }
+                            if (idx >= 0 && list[idx].content is MessageContent.Poll) {
+                                val m = list[idx]
+                                val p = m.content as MessageContent.Poll
+                                val opts = p.options.mapIndexed { oIdx, o -> if (oIdx in selected) o.copy(votes = o.votes + 1) else o }
+                                list[idx] = m.copy(content = p.copy(options = opts, myVotes = if (fromMe) selected else p.myVotes))
+                                dirtyMsgChats.add(chatJid)
+                                dirtyMessages += list[idx]
+                            }
+                        }
+                        "EventResponse" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val msgId = ev.optString("message_id")
+                            val resp = ev.optString("response")
+                            val list = getMsgs(chatJid)
+                            val idx = list.indexOfFirst { it.id == msgId }
+                            if (idx >= 0 && list[idx].content is MessageContent.Event) {
+                                val m = list[idx]
+                                val e = m.content as MessageContent.Event
+                                val next = when (resp) {
+                                    "Going" -> e.copy(going = e.going + 1)
+                                    "Maybe" -> e.copy(maybe = e.maybe + 1)
+                                    else -> e.copy(notGoing = e.notGoing + 1)
+                                }
+                                list[idx] = m.copy(content = next)
+                                dirtyMsgChats.add(chatJid)
+                                dirtyMessages += list[idx]
+                            }
+                        }
+                        "EventEdited" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val msgId = ev.optString("message_id")
+                            val list = getMsgs(chatJid)
+                            val idx = list.indexOfFirst { it.id == msgId }
+                            if (idx >= 0 && list[idx].content is MessageContent.Event) {
+                                val m = list[idx]
+                                val e = m.content as MessageContent.Event
+                                list[idx] = m.copy(
+                                    body = ev.optString("name", e.name),
+                                    content = e.copy(
+                                        name = ev.optString("name", e.name),
+                                        description = ev.optString("description", e.description),
+                                        startTime = ev.optLong("start_time", e.startTime),
+                                        endTime = ev.optLong("end_time", e.endTime),
+                                        location = ev.optString("location", e.location),
+                                        joinLink = ev.optString("join_link", e.joinLink),
+                                        scheduledCall = ev.optBoolean("scheduled_call", e.scheduledCall),
+                                        extraGuests = ev.optBoolean("extra_guests", e.extraGuests),
+                                        canceled = ev.optBoolean("canceled", e.canceled),
+                                    ),
+                                )
+                                dirtyMsgChats.add(chatJid)
+                                dirtyMessages += list[idx]
+                            }
+                        }
+                        "GroupMembers" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val arr = ev.optJSONArray("members")
+                            if (chatJid.isNotBlank() && arr != null) {
+                                val members = (0 until arr.length()).map { j ->
+                                    val o = arr.getJSONObject(j)
+                                    GroupMember(
+                                        jid = o.optString("jid"),
+                                        name = o.optString("name", o.optString("jid").substringBefore('@')),
+                                        isAdmin = o.optBoolean("is_admin"),
+                                        label = o.optString("label").ifBlank { null },
+                                    )
+                                }
+                                st = st.copy(groupMembers = st.groupMembers + (chatJid to members))
+                            }
+                        }
+                        "GroupInviteLink" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val link = ev.optString("link")
+                            if (chatJid.isNotBlank() && link.isNotBlank()) {
+                                st = st.copy(groupInviteLinks = st.groupInviteLinks + (chatJid to link))
+                            }
+                        }
+                        "GroupModesState" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            if (chatJid.isNotBlank()) {
+                                val cur = st.groupPermissions[chatJid] ?: GroupPermissions()
+                                st = st.copy(
+                                    groupPermissions = st.groupPermissions + (
+                                        chatJid to cur.copy(
+                                            announceOnly = ev.optBoolean("announce"),
+                                            editInfoLocked = ev.optBoolean("locked"),
+                                        )
+                                        ),
+                                )
+                            }
+                        }
+                        "GroupApprovalState" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            if (chatJid.isNotBlank()) {
+                                val cur = st.groupPermissions[chatJid] ?: GroupPermissions()
+                                st = st.copy(
+                                    groupPermissions = st.groupPermissions + (
+                                        chatJid to cur.copy(approvalRequired = ev.optBoolean("enabled"))
+                                        ),
+                                )
+                            }
+                        }
+                        "JoinRequests" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val arr = ev.optJSONArray("requests")
+                            if (chatJid.isNotBlank() && arr != null) {
+                                val reqs = (0 until arr.length()).map { j ->
+                                    val o = arr.getJSONObject(j)
+                                    o.optString("jid") to o.optString("name", o.optString("jid").substringBefore('@'))
+                                }
+                                st = st.copy(groupJoinRequests = st.groupJoinRequests + (chatJid to reqs))
+                            }
+                        }
+                        "ChatReadChanged" -> updateChatLocal(ev.optString("chat_jid"), persist = true) { it.copy(unreadCount = ev.optInt("unread_count", 0)) }
+                        "PinChanged" -> updateChatLocal(ev.optString("chat_jid"), persist = true) { it.copy(pinned = ev.optBoolean("pinned")) }
+                        "ArchiveChanged" -> updateChatLocal(ev.optString("chat_jid"), persist = true) { it.copy(archived = ev.optBoolean("archived")) }
+                        "MuteChanged" -> updateChatLocal(ev.optString("chat_jid"), persist = true) { it.copy(muted = ev.optBoolean("muted"), muteUntil = ev.optLong("mute_until")) }
+                        "LockChanged" -> updateChatLocal(ev.optString("chat_jid"), persist = true) { it.copy(locked = ev.optBoolean("locked")) }
+                        "DisappearingChanged" -> updateChatLocal(ev.optString("chat_jid"), persist = true) { it.copy(disappearingSecs = ev.optInt("duration_secs")) }
+                        "DefaultDisappearingTimerChanged" -> {
+                            st = st.copy(settings = st.settings.copy(defaultDisappearingSecs = ev.optInt("duration_secs")))
+                            settingsChanged = true
+                        }
+                        "FavoritesSync" -> ev.optJSONArray("chat_jids")?.let { arr ->
+                            val favs = (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotBlank() }.toSet()
+                            chatsByJid.values.toList().forEach { c ->
+                                val shouldFav = c.jid in favs
+                                if (c.favorite != shouldFav) {
+                                    val updated = c.copy(favorite = shouldFav)
+                                    markChatDirty(updated)
+                                }
+                            }
+                        }
+                        "Blocklist" -> ev.optJSONArray("jids")?.let { arr ->
+                            val blocked = (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotBlank() }.toSet()
+                            chatsByJid.values.toList().forEach { c ->
+                                val shouldBlock = c.jid in blocked
+                                if (c.blocked != shouldBlock) {
+                                    val updated = c.copy(blocked = shouldBlock)
+                                    markChatDirty(updated)
+                                }
+                            }
+                        }
+                        "PrivacyState" -> ev.optJSONObject("settings")?.let { p ->
+                            var s = st.settings
+                            if (p.has("last")) s = s.copy(privacyLastSeen = p.optString("last", s.privacyLastSeen))
+                            if (p.has("online")) s = s.copy(privacyOnline = p.optString("online", s.privacyOnline))
+                            if (p.has("profile")) s = s.copy(privacyProfilePhoto = p.optString("profile", s.privacyProfilePhoto))
+                            if (p.has("status")) s = s.copy(privacyAbout = p.optString("status", s.privacyAbout))
+                            if (p.has("groupadd")) s = s.copy(privacyGroups = p.optString("groupadd", s.privacyGroups))
+                            if (p.has("calladd")) s = s.copy(privacyCalls = p.optString("calladd", s.privacyCalls))
+                            if (p.has("readreceipts")) s = s.copy(readReceipts = p.optString("readreceipts") != "none")
+                            st = st.copy(settings = s)
+                            settingsChanged = true
+                        }
+                        "StarChanged" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val msgId = ev.optString("message_id")
+                            val starred = ev.optBoolean("starred")
+                            val list = getMsgs(chatJid)
+                            val idx = list.indexOfFirst { it.id == msgId }
+                            if (idx >= 0) {
+                                list[idx] = list[idx].copy(starred = starred)
+                                dirtyMsgChats.add(chatJid)
+                                dirtyMessages += list[idx]
+                            }
+                        }
+                        "MessagePinChanged" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val msgId = ev.optString("message_id")
+                            val pinned = ev.optBoolean("pinned")
+                            val list = getMsgs(chatJid)
+                            val idx = list.indexOfFirst { it.id == msgId }
+                            if (idx >= 0) {
+                                list[idx] = list[idx].copy(pinned = pinned)
+                                dirtyMsgChats.add(chatJid)
+                                dirtyMessages += list[idx]
+                            }
+                        }
+                        "MessageKept" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val msgId = ev.optString("message_id")
+                            val kept = ev.optBoolean("kept")
+                            val list = getMsgs(chatJid)
+                            val idx = list.indexOfFirst { it.id == msgId }
+                            if (idx >= 0) {
+                                list[idx] = list[idx].copy(kept = kept)
+                                dirtyMsgChats.add(chatJid)
+                                dirtyMessages += list[idx]
+                            }
+                        }
+                        "MessageDeletedForMe" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val msgId = ev.optString("message_id")
+                            val list = getMsgs(chatJid)
+                            if (list.removeAll { it.id == msgId }) {
+                                dirtyMsgChats.add(chatJid)
+                            }
+                            deletedMessages += chatJid to msgId
+                        }
+                        "MessageSent" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val msgId = ev.optString("message_id")
+                            val echoId = ev.optString("echo_id").ifBlank { msgId }
+                            val list = getMsgs(chatJid)
+                            val idx = list.indexOfFirst { it.id == echoId || it.id == msgId }
+                            if (idx >= 0) {
+                                list[idx] = list[idx].copy(id = msgId, delivery = DeliveryState.SENT)
+                                dirtyMsgChats.add(chatJid)
+                                dirtyMessages += list[idx]
+                            }
+                        }
+                        "Receipt" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val ids = ev.optJSONArray("message_ids")?.let { a -> (0 until a.length()).map { a.getString(it) }.toSet() } ?: emptySet()
+                            val ds = when (ev.optString("kind")) {
+                                "Read", "ReadSelf" -> DeliveryState.READ
+                                "Delivered", "Played", "PlayedSelf" -> DeliveryState.DELIVERED
+                                else -> DeliveryState.SENT
+                            }
+                            val list = getMsgs(chatJid)
+                            var modified = false
+                            for (idx in list.indices) {
+                                if (list[idx].id in ids) {
+                                    list[idx] = list[idx].copy(delivery = ds)
+                                    dirtyMessages += list[idx]
+                                    modified = true
+                                }
+                            }
+                            if (modified) dirtyMsgChats.add(chatJid)
+                        }
+                        "TypingReceived" -> updateChatLocal(ev.optString("chat_jid")) { it.copy(typing = ev.optBoolean("typing")) }
+                        "PresenceReceived" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val online = ev.optBoolean("online")
+                            updateChatLocal(chatJid) { it.copy(online = online, subtitle = if (online) "online" else it.subtitle) }
+                        }
+                        "MessageEdited" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val msgId = ev.optString("message_id")
+                            val body = ev.optString("new_body")
+                            val list = getMsgs(chatJid)
+                            val idx = list.indexOfFirst { it.id == msgId }
+                            if (idx >= 0) {
+                                list[idx] = list[idx].copy(body = body, edited = true)
+                                dirtyMsgChats.add(chatJid)
+                                dirtyMessages += list[idx]
+                            }
+                        }
+                        "MessageRevoked" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val msgId = ev.optString("message_id")
+                            val list = getMsgs(chatJid)
+                            val idx = list.indexOfFirst { it.id == msgId }
+                            if (idx >= 0) {
+                                list[idx] = list[idx].copy(body = "This message was deleted", revoked = true, content = MessageContent.Text)
+                                dirtyMsgChats.add(chatJid)
+                                dirtyMessages += list[idx]
+                            }
+                        }
+                        // ------------------------------------------------------------------
+                        // Channels
+                        // ------------------------------------------------------------------
+                        "ChannelsListed" -> ev.optJSONArray("channels")?.let { arr ->
+                            channelsByJid.clear()
+                            for (j in 0 until arr.length()) {
+                                val ch = parseChannel(arr.getJSONObject(j))
+                                if (ch.jid.isNotBlank()) channelsByJid[ch.jid] = ch
+                            }
+                            channelsChanged = true
+                        }
+                        "ChannelFollowed", "ChannelCreated", "ChannelInfoUpdated" -> ev.optJSONObject("channel")?.let { o ->
+                            val ch = parseChannel(o)
+                            if (ch.jid.isNotBlank()) {
+                                channelsByJid[ch.jid] = ch
+                                channelsChanged = true
+                            }
+                        }
+                        "ChannelUnfollowed" -> {
+                            val jid = ev.optString("jid")
+                            if (channelsByJid.remove(jid) != null) channelsChanged = true
+                        }
+                        "ChannelInfoFetched" -> ev.optJSONObject("channel")?.let { o ->
+                            val base = parseChannel(o)
+                            val names = ev.optJSONArray("follower_names")?.let { a -> (0 until a.length()).map { a.optString(it) } }.orEmpty()
+                            val adminCount = if (ev.isNull("admin_count")) base.adminCount else ev.optInt("admin_count")
+                            if (base.jid.isNotBlank()) {
+                                channelsByJid[base.jid] = base.copy(adminCount = adminCount, followerSample = names)
+                                channelsChanged = true
+                            }
+                        }
+                        "ChannelDirectoryFetched" -> ev.optJSONArray("entries")?.let { arr ->
+                            val fetched = (0 until arr.length()).map { parseChannel(arr.getJSONObject(it)) }
+                            val cursor = ev.optString("cursor").ifBlank { null }
+                            val next = if (cursor != null) {
+                                val existingJids = st.directoryChannels.map { it.jid }.toSet()
+                                st.directoryChannels + fetched.filterNot { it.jid in existingJids }
+                            } else fetched
+                            st = st.copy(
+                                directoryChannels = next,
+                                directoryLoading = false,
+                                directoryHasMore = !ev.isNull("next_cursor") && ev.optString("next_cursor").isNotBlank(),
+                            )
+                        }
+                        "ChannelMuteSet" -> {
+                            val jid = ev.optString("jid")
+                            channelsByJid[jid]?.let {
+                                channelsByJid[jid] = it.copy(muted = ev.optBoolean("muted"))
+                                channelsChanged = true
+                            }
+                        }
+                        "ChannelFollowerMuteSet" -> {
+                            val jid = ev.optString("jid")
+                            channelsByJid[jid]?.let {
+                                channelsByJid[jid] = it.copy(followerMuted = ev.optBoolean("muted"))
+                                channelsChanged = true
+                            }
+                        }
+                        "ChannelCountersUpdated" -> {
+                            val jid = ev.optString("jid")
+                            val serverId = ev.optLong("server_id")
+                            val rx = ev.optJSONArray("reactions")?.let { a ->
+                                (0 until a.length()).map { j ->
+                                    val o = a.getJSONObject(j)
+                                    ReactionCount(o.optString("emoji"), o.optInt("count"))
+                                }
+                            }
+                            if (jid.isNotBlank() && serverId > 0L && rx != null) {
+                                val list = getMsgs(jid)
+                                val idx = list.indexOfFirst { it.serverId == serverId }
+                                if (idx >= 0) {
+                                    list[idx] = list[idx].copy(reactions = rx)
+                                    dirtyMsgChats.add(jid)
+                                    dirtyMessages += list[idx]
+                                }
+                            }
+                        }
+                        // ------------------------------------------------------------------
+                        // Communities
+                        // ------------------------------------------------------------------
+                        "ParticipatingCommunities" -> ev.optJSONArray("communities")?.let { arr ->
+                            val prev = communitiesByJid.toMap()
+                            communitiesByJid.clear()
+                            for (j in 0 until arr.length()) {
+                                val o = arr.getJSONObject(j)
+                                val jid = o.optString("jid")
+                                if (jid.isNotBlank()) {
+                                    communitiesByJid[jid] = Community(
+                                        jid = jid,
+                                        name = o.optString("name", "Community"),
+                                        description = o.optString("description"),
+                                        participantCount = o.optInt("participant_count"),
+                                        subgroups = prev[jid]?.subgroups ?: emptyList(),
+                                    )
+                                    followUpCommands += JSONObject().put("type", "FetchCommunitySubgroups").put("community_jid", jid)
+                                }
+                            }
+                            communitiesChanged = true
+                        }
+                        "CommunitySubgroups" -> {
+                            val comJid = ev.optString("community_jid")
+                            val arr = ev.optJSONArray("subgroups")
+                            if (comJid.isNotBlank() && arr != null) {
+                                val sgs = (0 until arr.length()).map { j ->
+                                    val s = arr.getJSONObject(j)
+                                    CommunitySubgroup(
+                                        jid = s.optString("jid"),
+                                        subject = s.optString("subject", "Group"),
+                                        participantCount = if (s.isNull("participant_count")) null else s.optInt("participant_count"),
+                                        isDefault = s.optBoolean("is_default_sub_group"),
+                                        isGeneral = s.optBoolean("is_general_chat"),
+                                    )
+                                }
+                                val existing = communitiesByJid[comJid] ?: Community(comJid, "Community")
+                                communitiesByJid[comJid] = existing.copy(subgroups = sgs)
+                                communitiesChanged = true
+                            }
+                        }
+                        "ChatCommunity" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val parentJid = ev.optString("parent_jid").ifBlank { null }
+                            val isParent = ev.optBoolean("is_parent")
+                            if (chatJid.isNotBlank()) {
+                                updateChatLocal(chatJid, persist = true) { it.copy(parentJid = parentJid ?: it.parentJid, isParent = isParent || it.isParent) }
+                            }
+                        }
+                        "CommunityCreated" -> {
+                            val jid = ev.optString("jid")
+                            val name = ev.optString("name", "Community")
+                            if (jid.isNotBlank() && jid !in communitiesByJid) {
+                                communitiesByJid[jid] = Community(jid, name)
+                                communitiesChanged = true
+                            }
+                        }
+                        "CommunitySubgroupCreated", "CommunitySubgroupJoined" -> {
+                            val comJid = ev.optString("community_jid")
+                            val grp = ev.optJSONObject("group")
+                            if (comJid.isNotBlank() && grp != null) {
+                                val gJid = grp.optString("jid")
+                                val gTitle = grp.optString("title", "Group")
+                                if (gJid.isNotBlank()) {
+                                    val chat = Chat(
+                                        jid = gJid,
+                                        title = gTitle,
+                                        kind = ChatKind.GROUP,
+                                        parentJid = comJid,
+                                        timestamp = grp.optLong("timestamp"),
+                                        avatarSeed = FormatUtils.avatarSeedForJid(gJid),
+                                    )
+                                    markChatDirty(chat)
+                                    val existing = communitiesByJid[comJid] ?: Community(comJid, "Community")
+                                    if (existing.subgroups.none { it.jid == gJid }) {
+                                        communitiesByJid[comJid] = existing.copy(subgroups = existing.subgroups + CommunitySubgroup(gJid, gTitle))
+                                        communitiesChanged = true
+                                    }
+                                }
+                            }
+                        }
+                        "CommunityDeactivated" -> {
+                            if (communitiesByJid.remove(ev.optString("community_jid")) != null) {
+                                communitiesChanged = true
+                            }
+                        }
+                        // ------------------------------------------------------------------
+                        // Labels & Quick Replies
+                        // ------------------------------------------------------------------
+                        "LabelEdited" -> {
+                            val id = ev.optString("label_id")
+                            if (id.isNotBlank()) {
+                                if (ev.optBoolean("deleted")) {
+                                    labelsById.remove(id)
+                                    deletedLabels += id
+                                    chatsByJid.values.toList().forEach { c ->
+                                        if (id in c.labelIds) updateChatLocal(c.jid) { it.copy(labelIds = it.labelIds - id) }
+                                    }
+                                } else {
+                                    val lbl = ChatLabel(
+                                        id = id,
+                                        name = ev.optString("name", id),
+                                        colorIndex = ev.optInt("color", 0),
+                                        listType = if (ev.isNull("list_type")) null else ev.optInt("list_type"),
+                                    )
+                                    labelsById[id] = lbl
+                                    dirtyLabels += lbl
+                                }
+                                labelsChanged = true
+                            }
+                        }
+                        "LabelDeleted" -> {
+                            val id = ev.optString("label_id")
+                            if (id.isNotBlank()) {
+                                labelsById.remove(id)
+                                deletedLabels += id
+                                chatsByJid.values.toList().forEach { c ->
+                                    if (id in c.labelIds) updateChatLocal(c.jid) { it.copy(labelIds = it.labelIds - id) }
+                                }
+                                labelsChanged = true
+                            }
+                        }
+                        "ChatLabelChanged" -> {
+                            val id = ev.optString("label_id")
+                            val chatJid = ev.optString("chat_jid")
+                            val labeled = ev.optBoolean("labeled")
+                            if (id.isNotBlank() && chatJid.isNotBlank()) {
+                                updateChatLocal(chatJid) { c ->
+                                    c.copy(labelIds = if (labeled) c.labelIds + id else c.labelIds - id)
+                                }
+                                dirtyChatLabels += Triple(chatJid, id, labeled)
+                            }
+                        }
+                        "MessageLabelChanged" -> {
+                            val id = ev.optString("label_id")
+                            val chatJid = ev.optString("chat_jid")
+                            val msgId = ev.optString("message_id")
+                            val labeled = ev.optBoolean("labeled")
+                            if (id.isNotBlank() && chatJid.isNotBlank() && msgId.isNotBlank()) {
+                                val list = getMsgs(chatJid)
+                                val idx = list.indexOfFirst { it.id == msgId }
+                                if (idx >= 0) {
+                                    val m = list[idx]
+                                    list[idx] = m.copy(labelIds = if (labeled) m.labelIds + id else m.labelIds - id)
+                                    dirtyMsgChats.add(chatJid)
+                                }
+                            }
+                        }
+                        "LabelsRebuilt" -> {
+                            val newLabels = ev.optJSONArray("labels")?.let { arr ->
+                                (0 until arr.length()).map { j ->
+                                    val o = arr.getJSONObject(j)
+                                    ChatLabel(
+                                        id = o.optString("id"),
+                                        name = o.optString("name"),
+                                        colorIndex = o.optInt("color", 0),
+                                        listType = if (o.isNull("list_type")) null else o.optInt("list_type"),
+                                    )
+                                }
+                            }.orEmpty()
+                            val mappings = ev.optJSONArray("chat_labels")?.let { arr ->
+                                (0 until arr.length()).mapNotNull { j ->
+                                    val o = arr.getJSONObject(j)
+                                    val cj = o.optString("chat_jid")
+                                    val lid = o.optString("label_id")
+                                    if (cj.isNotBlank() && lid.isNotBlank()) cj to lid else null
+                                }
+                            }.orEmpty()
+                            labelsById.clear()
+                            newLabels.forEach { labelsById[it.id] = it }
+                            labelsChanged = true
+                            val mapByChat = HashMap<String, MutableSet<String>>()
+                            mappings.forEach { (cj, lid) -> mapByChat.getOrPut(cj) { mutableSetOf() }.add(lid) }
+                            chatsByJid.values.toList().forEach { c ->
+                                val nextIds = mapByChat[c.jid]?.toSet() ?: emptySet()
+                                if (c.labelIds != nextIds) updateChatLocal(c.jid) { it.copy(labelIds = nextIds) }
+                            }
+                            replacedLabels = newLabels to mappings
+                        }
+                        "QuickReplyEdited" -> {
+                            val id = ev.optString("id")
+                            if (id.isNotBlank()) {
+                                if (ev.optBoolean("deleted")) {
+                                    quickRepliesById.remove(id)
+                                    deletedQuickReplies += id
+                                } else {
+                                    val kw = ev.optJSONArray("keywords")?.let { a -> (0 until a.length()).map { a.optString(it) } }.orEmpty()
+                                    val qr = QuickReply(id, ev.optString("shortcut"), ev.optString("message"), kw, ev.optInt("count"))
+                                    quickRepliesById[id] = qr
+                                    dirtyQuickReplies += qr
+                                }
+                                quickRepliesChanged = true
+                            }
+                        }
+                        "QuickReplyDeleted" -> {
+                            val id = ev.optString("id")
+                            if (id.isNotBlank()) {
+                                quickRepliesById.remove(id)
+                                deletedQuickReplies += id
+                                quickRepliesChanged = true
+                            }
+                        }
+                        // ------------------------------------------------------------------
+                        // Statuses
+                        // ------------------------------------------------------------------
+                        "StatusReceived", "StatusMediaPosted" -> ev.optJSONObject("status")?.let { s ->
+                            val mediaKindStr = s.optJSONObject("kind")?.optString("media").orEmpty()
+                            val post = StatusPost(
+                                id = s.optString("id"),
+                                authorJid = s.optString("author_jid"),
+                                authorName = s.optString("author_name", s.optString("author_jid").substringBefore('@')),
+                                body = s.optString("body"),
+                                timestamp = s.optLong("timestamp"),
+                                fromMe = s.optBoolean("from_me"),
+                                isPhoto = mediaKindStr.equals("Photo", true) || s.optString("photo_thumbnail").isNotBlank(),
+                                isVideo = mediaKindStr.equals("Video", true) || s.optString("video_thumbnail").isNotBlank(),
+                                backgroundArgb = if (s.isNull("background_argb")) null else s.optLong("background_argb"),
+                                thumbnailB64 = s.optString("photo_thumbnail").ifBlank { s.optString("video_thumbnail").ifBlank { null } },
+                            )
+                            if (post.id.isNotBlank()) {
+                                statusesList.removeAll { it.id == post.id }
+                                statusesList.add(0, post)
+                                statusesChanged = true
+                            }
+                        }
+                        "StatusDeleted" -> {
+                            val id = ev.optString("message_id")
+                            if (statusesList.removeAll { it.id == id }) statusesChanged = true
+                        }
+                        "StatusMuteChanged" -> {
+                            val authorJid = ev.optString("author_jid")
+                            val muted = ev.optBoolean("muted")
+                            for (idx in statusesList.indices) {
+                                if (statusesList[idx].authorJid == authorJid && statusesList[idx].muted != muted) {
+                                    statusesList[idx] = statusesList[idx].copy(muted = muted)
+                                    statusesChanged = true
+                                }
+                            }
+                        }
+                        // ------------------------------------------------------------------
+                        // Calls & Call History
+                        // ------------------------------------------------------------------
+                        "CallHistoryRecord" -> ev.optJSONObject("record")?.let { r ->
+                            val id = r.optString("id").ifBlank { r.optString("call_id") }
+                            val chatJid = r.optString("chat_jid")
+                            if (id.isNotBlank() && chatJid.isNotBlank()) {
+                                val entry = CallLogEntry(
+                                    id = id,
+                                    chatJid = chatJid,
+                                    displayName = resolveName(chatJid),
+                                    video = r.optBoolean("video"),
+                                    outgoing = r.optBoolean("outgoing"),
+                                    missed = r.optBoolean("missed"),
+                                    durationSecs = r.optInt("duration_secs"),
+                                    startedAt = r.optLong("started_at"),
+                                )
+                                callsById[id] = entry
+                                dirtyCalls += entry
+                                callsChanged = true
+                            }
+                        }
+                        "CallMissed" -> {
+                            val id = ev.optString("call_id")
+                            val chatJid = ev.optString("chat_jid")
+                            if (id.isNotBlank() && chatJid.isNotBlank()) {
+                                val entry = CallLogEntry(
+                                    id = id,
+                                    chatJid = chatJid,
+                                    displayName = resolveName(chatJid),
+                                    missed = true,
+                                    startedAt = ev.optLong("at"),
+                                )
+                                callsById[id] = entry
+                                dirtyCalls += entry
+                                callsChanged = true
+                            }
+                        }
+                        "IncomingCall" -> st = st.copy(
+                            activeCall = ActiveCall(
+                                callId = ev.optString("call_id"),
+                                chatJid = ev.optString("chat_jid"),
+                                displayName = resolveName(ev.optString("chat_jid")),
+                                video = ev.optBoolean("video"),
+                                incoming = true,
+                                phase = CallPhase.INCOMING,
+                            ),
+                        )
+                        "CallChanged" -> {
+                            val ph = when (ev.optString("phase")) {
+                                "Ringing" -> CallPhase.RINGING
+                                "Connecting" -> CallPhase.CONNECTING
+                                "Active" -> CallPhase.ACTIVE
+                                else -> CallPhase.ENDED
+                            }
+                            st = if (ph == CallPhase.ENDED) st.copy(activeCall = null)
+                            else st.copy(activeCall = st.activeCall?.copy(phase = ph, seconds = ev.optInt("seconds")))
+                        }
+                        // ------------------------------------------------------------------
+                        // Business & Catalog
+                        // ------------------------------------------------------------------
+                        "BusinessProfileFetched" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val prof = ev.optJSONObject("profile")?.let { parseBusinessProfile(it) }
+                            if (chatJid.isNotBlank() && prof != null) {
+                                st = st.copy(businessProfiles = st.businessProfiles + (chatJid to prof))
+                            }
+                        }
+                        "OwnBusinessProfileFetched" -> {
+                            val prof = ev.optJSONObject("profile")?.let { parseBusinessProfile(it) }
+                            if (prof != null) st = st.copy(ownBusinessProfile = prof)
+                        }
+                        "BusinessCategoriesFetched" -> ev.optJSONArray("categories")?.let { arr ->
+                            val cats = (0 until arr.length()).map { j ->
+                                val o = arr.getJSONObject(j)
+                                BusinessCategory(o.optString("id"), o.optString("name"))
+                            }
+                            if (cats.isNotEmpty()) st = st.copy(businessCategories = cats)
+                        }
+                        "CatalogFetched" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val arr = ev.optJSONArray("products")
+                            if (chatJid.isNotBlank() && arr != null) {
+                                val products = (0 until arr.length()).map { parseBusinessProduct(arr.getJSONObject(it)) }
+                                st = st.copy(businessCatalogs = st.businessCatalogs + (chatJid to products))
+                            }
+                        }
+                        "CollectionsFetched" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val arr = ev.optJSONArray("collections")
+                            if (chatJid.isNotBlank() && arr != null) {
+                                val cols = (0 until arr.length()).map { j ->
+                                    val c = arr.getJSONObject(j)
+                                    val prods = c.optJSONArray("products")?.let { pa ->
+                                        (0 until pa.length()).map { parseBusinessProduct(pa.getJSONObject(it)) }
+                                    }.orEmpty()
+                                    BusinessCollection(c.optString("id"), c.optString("name"), prods)
+                                }
+                                st = st.copy(businessCollections = st.businessCollections + (chatJid to cols))
+                            }
+                        }
+                        "OrderDetailsFetched" -> {
+                            val orderId = ev.optString("order_id")
+                            val o = ev.optJSONObject("order")
+                            if (orderId.isNotBlank() && o != null) {
+                                val items = o.optJSONArray("items")?.let { ia ->
+                                    (0 until ia.length()).map { j ->
+                                        val itObj = ia.getJSONObject(j)
+                                        val variant = itObj.optJSONArray("variant")?.let { va ->
+                                            (0 until va.length()).joinToString(", ") { k ->
+                                                val v = va.getJSONObject(k)
+                                                "${v.optString("dimension")}: ${v.optString("value")}"
+                                            }
+                                        }.orEmpty()
+                                        OrderItem(
+                                            name = itObj.optString("name"),
+                                            priceAmount1000 = itObj.optLong("price_amount_1000"),
+                                            currency = itObj.optString("price_currency", "USD"),
+                                            quantity = itObj.optInt("quantity", 1),
+                                            variant = variant,
+                                        )
+                                    }
+                                }.orEmpty()
+                                val details = OrderDetails(
+                                    orderId = orderId,
+                                    items = items,
+                                    subtotal1000 = o.optLong("subtotal_amount_1000"),
+                                    total1000 = o.optLong("total_amount_1000"),
+                                    currency = o.optString("currency", "USD"),
+                                )
+                                st = st.copy(orderDetails = st.orderDetails + (orderId to details))
+                            }
+                        }
+                        // ------------------------------------------------------------------
+                        // History Paging
+                        // ------------------------------------------------------------------
+                        "HistoryBoundary" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val more = ev.optBoolean("more_on_phone")
+                            if (chatJid.isNotBlank()) {
+                                st = st.copy(
+                                    chatsWithMoreHistory = if (more) st.chatsWithMoreHistory + chatJid else st.chatsWithMoreHistory - chatJid,
+                                )
+                            }
+                        }
+                        "HistoryPageFetched" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val end = ev.optBoolean("end_of_history")
+                            if (chatJid.isNotBlank()) {
+                                st = st.copy(
+                                    loadingHistoryChats = st.loadingHistoryChats - chatJid,
+                                    chatsWithMoreHistory = if (end) st.chatsWithMoreHistory - chatJid else st.chatsWithMoreHistory,
+                                )
+                            }
+                        }
+                        "HistoryFetchFailed" -> {
+                            val chatJid = ev.optString("chat_jid")
+                            val msg = ev.optString("message", "Could not load older messages")
+                            st = st.copy(loadingHistoryChats = st.loadingHistoryChats - chatJid)
+                            toasts += msg
+                        }
+                    }
+                }.onFailure { err ->
+                    bugs += BatchBug("bridge", evType.ifBlank { "unknown" }, err.message ?: "event error", BugSeverity.WARNING)
+                }
+            }
+
+            // Finalize single sorted snapshots.
+            val finalChats = if (chatsDirtySort) sortChats(chatsByJid.values) else st.chats
+            val finalMsgs = if (dirtyMsgChats.isNotEmpty()) {
+                val map = HashMap(st.messagesByChat)
+                dirtyMsgChats.forEach { jid ->
+                    val list = msgsByChat[jid]
+                    if (list != null) {
+                        list.sortBy { it.timestamp }
+                        map[jid] = list.toList()
+                    }
+                }
+                deletedChats.forEach { map.remove(it) }
+                map
+            } else if (deletedChats.isNotEmpty()) {
+                st.messagesByChat - deletedChats
+            } else st.messagesByChat
+
+            val nextState = st.copy(
+                chats = finalChats,
+                messagesByChat = finalMsgs,
+                calls = if (callsChanged) callsById.values.sortedByDescending { it.startedAt } else st.calls,
+                labels = if (labelsChanged) labelsById.values.toList() else st.labels,
+                quickReplies = if (quickRepliesChanged) quickRepliesById.values.toList() else st.quickReplies,
+                channels = if (channelsChanged) channelsByJid.values.toList() else st.channels,
+                communities = if (communitiesChanged) communitiesByJid.values.toList() else st.communities,
+                statuses = if (statusesChanged) statusesList.sortedByDescending { it.timestamp } else st.statuses,
+            )
+
+            return BatchResult(
+                nextState = nextState,
+                dirtyChats = dirtyChats,
+                deletedChats = deletedChats,
+                clearedChats = clearedChats,
+                dirtyMessages = dirtyMessages,
+                deletedMessages = deletedMessages,
+                dirtyCalls = dirtyCalls,
+                dirtyLabels = dirtyLabels,
+                deletedLabels = deletedLabels,
+                dirtyChatLabels = dirtyChatLabels,
+                replacedLabels = replacedLabels,
+                dirtyQuickReplies = dirtyQuickReplies,
+                deletedQuickReplies = deletedQuickReplies,
+                mediaRefs = mediaRefs,
+                settingsChanged = settingsChanged,
+                syncActivitySeen = syncActivitySeen,
+                pairedStateChange = pairedStateChange,
+                keepAliveText = keepAliveText,
+                stopKeepAlive = stopKeepAlive,
+                offlineSyncCompleted = offlineSyncCompleted,
+                stopSessionOnQrExpired = stopSessionOnQrExpired,
+                avatarRequests = avatarRequests,
+                resetAvatarRequests = resetAvatarRequests,
+                followUpCommands = followUpCommands,
+                bugs = bugs,
+                toasts = toasts,
+            )
+        }
+
+        private fun parseChannel(c: JSONObject): Channel = Channel(
+            jid = c.optString("jid"),
+            name = c.optString("name"),
+            description = c.optString("description"),
+            followers = c.optLong("followers"),
+            verified = c.optBoolean("verified"),
+            role = when (c.optString("role")) {
+                "Owner" -> ChannelRole.OWNER
+                "Admin" -> ChannelRole.ADMIN
+                "Follower" -> ChannelRole.FOLLOWER
+                else -> ChannelRole.GUEST
+            },
+            muted = c.optBoolean("muted"),
+            followerMuted = c.optBoolean("follower_muted"),
+            inviteCode = c.optString("invite_code").ifBlank { null },
+            createdAt = c.optLong("created_at"),
         )
+
+        private fun parseBusinessProfile(p: JSONObject): BusinessProfile {
+            val websites = p.optJSONArray("websites")?.let { a -> (0 until a.length()).map { a.optString(it) } }.orEmpty()
+            val cats = p.optJSONArray("categories")?.let { a ->
+                (0 until a.length()).map { j ->
+                    val o = a.getJSONObject(j)
+                    BusinessCategory(o.optString("id"), o.optString("name"))
+                }
+            }.orEmpty()
+            val hours = p.optJSONArray("hours")?.let { a ->
+                (0 until a.length()).map { j ->
+                    val o = a.getJSONObject(j)
+                    BusinessHours(
+                        day = o.optString("day"),
+                        mode = o.optString("mode"),
+                        openMinutes = if (o.isNull("open_minutes")) null else o.optInt("open_minutes"),
+                        closeMinutes = if (o.isNull("close_minutes")) null else o.optInt("close_minutes"),
+                    )
+                }
+            }.orEmpty()
+            return BusinessProfile(
+                description = p.optString("description"),
+                email = p.optString("email").ifBlank { null },
+                websites = websites,
+                categories = cats,
+                address = p.optString("address").ifBlank { null },
+                hoursTimezone = p.optString("hours_timezone").ifBlank { null },
+                hours = hours,
+            )
+        }
+
+        private fun parseBusinessProduct(p: JSONObject): BusinessProduct = BusinessProduct(
+            id = p.optString("id"),
+            name = p.optString("name"),
+            description = p.optString("description"),
+            priceAmount1000 = if (p.isNull("price_amount_1000")) null else p.optLong("price_amount_1000"),
+            saleAmount1000 = if (p.isNull("sale_amount_1000")) null else p.optLong("sale_amount_1000"),
+            currency = p.optString("price_currency", "USD"),
+            availability = p.optString("availability", "IN_STOCK"),
+            hidden = p.optBoolean("hidden"),
+            imageUrl = p.optString("image_url").ifBlank { null },
+        )
+
+        private fun parseLiveMessage(m: JSONObject): Message {
+            val k = m.optJSONObject("kind")
+            val content: MessageContent = when (k?.optString("kind")) {
+                "Poll" -> {
+                    val opts = k.optJSONArray("options")?.let { a ->
+                        (0 until a.length()).map { idx ->
+                            val o = a.getJSONObject(idx)
+                            PollOption(o.optString("label"), o.optInt("votes"))
+                        }
+                    }.orEmpty()
+                    val mv = k.optJSONArray("my_votes")?.let { a -> (0 until a.length()).map { a.getInt(it) } }.orEmpty()
+                    val cor = if (k.isNull("correct")) null else k.optInt("correct")
+                    MessageContent.Poll(k.optString("question"), opts, k.optBoolean("multiple"), mv, cor)
+                }
+                "Event" -> MessageContent.Event(
+                    name = k.optString("name"),
+                    description = k.optString("description"),
+                    startTime = k.optLong("start_time"),
+                    endTime = k.optLong("end_time"),
+                    location = k.optString("location"),
+                    joinLink = k.optString("join_link"),
+                    scheduledCall = k.optBoolean("scheduled_call"),
+                    extraGuests = k.optBoolean("extra_guests"),
+                    canceled = k.optBoolean("canceled"),
+                    myRsvp = if (k.isNull("my_rsvp")) null else when (k.optString("my_rsvp")) {
+                        "Going" -> EventRsvp.GOING
+                        "Maybe" -> EventRsvp.MAYBE
+                        "NotGoing" -> EventRsvp.NOT_GOING
+                        else -> null
+                    },
+                    going = k.optInt("going"),
+                    maybe = k.optInt("maybe"),
+                    notGoing = k.optInt("not_going"),
+                )
+                "Location" -> MessageContent.Location(k.optString("name"), k.optDouble("latitude"), k.optDouble("longitude"))
+                "Contact" -> MessageContent.Contact(k.optString("name"), k.optString("phone"))
+                "Order" -> MessageContent.Order(
+                    k.optString("order_id"),
+                    k.optString("token"),
+                    k.optInt("item_count"),
+                    k.optLong("total_amount_1000"),
+                    k.optString("currency"),
+                    k.optString("status"),
+                )
+                "Product" -> MessageContent.Product(
+                    title = k.optString("title"),
+                    description = k.optString("description"),
+                    priceAmount1000 = if (k.isNull("price_amount_1000")) null else k.optLong("price_amount_1000"),
+                    currency = k.optString("currency"),
+                    retailerId = k.optString("retailer_id"),
+                    url = k.optString("url"),
+                    catalogTitle = k.optString("catalog_title"),
+                    footer = k.optString("footer"),
+                    thumbnailB64 = k.optString("thumbnail").ifBlank { null },
+                )
+                "Buttons" -> {
+                    val btns = k.optJSONArray("buttons")?.let { a ->
+                        (0 until a.length()).map { idx ->
+                            val b = a.getJSONObject(idx)
+                            val act = b.optJSONObject("action")?.let { ao ->
+                                ButtonAction(ao.optString("type"), ao.optString("value"))
+                            }
+                            InteractiveButton(b.optString("id"), b.optString("text"), b.optInt("index"), act)
+                        }
+                    }.orEmpty()
+                    MessageContent.Buttons(k.optString("footer"), k.optString("flavor", "Buttons"), btns)
+                }
+                "ListMsg" -> {
+                    val secs = k.optJSONArray("sections")?.let { a ->
+                        (0 until a.length()).map { idx ->
+                            val s = a.getJSONObject(idx)
+                            val rows = s.optJSONArray("rows")?.let { ra ->
+                                (0 until ra.length()).map { j ->
+                                    val r = ra.getJSONObject(j)
+                                    ListMsgRow(r.optString("id"), r.optString("title"), r.optString("description"))
+                                }
+                            }.orEmpty()
+                            ListMsgSection(s.optString("title"), rows)
+                        }
+                    }.orEmpty()
+                    MessageContent.ListMsg(k.optString("description"), k.optString("button_label", "Options"), k.optString("footer"), secs)
+                }
+                "Carousel" -> {
+                    val cards = k.optJSONArray("cards")?.let { a ->
+                        (0 until a.length()).map { idx ->
+                            val c = a.getJSONObject(idx)
+                            val btns = c.optJSONArray("buttons")?.let { ba -> (0 until ba.length()).map { ba.optString(it) } }.orEmpty()
+                            CarouselCard(
+                                title = c.optString("title"),
+                                body = c.optString("body"),
+                                imageLabel = c.optString("image").ifBlank { null },
+                                thumbnailB64 = c.optString("thumbnail").ifBlank { null },
+                                buttons = btns,
+                            )
+                        }
+                    }.orEmpty()
+                    MessageContent.Carousel(k.optString("body"), cards)
+                }
+                "Media" -> MessageContent.Media(
+                    mediaKind = runCatching { MediaKind.valueOf(k.optString("media", "DOCUMENT").uppercase()) }.getOrDefault(MediaKind.DOCUMENT),
+                    caption = k.optString("caption"),
+                    seconds = k.optInt("seconds"),
+                    sizeBytes = k.optLong("size_bytes"),
+                    fileName = m.optString("document_name").ifBlank { null },
+                    pageCount = if (m.isNull("document_page_count")) null else m.optInt("document_page_count"),
+                    width = if (m.isNull("video_width")) null else m.optInt("video_width"),
+                    height = if (m.isNull("video_height")) null else m.optInt("video_height"),
+                    gifPlayback = m.optBoolean("gif_playback"),
+                    videoNote = m.optBoolean("video_note"),
+                    stickerAnimated = m.optBoolean("sticker_animated"),
+                    stickerLottie = m.optBoolean("sticker_lottie"),
+                    waveform = decodeWaveform(m.optString("voice_waveform").ifBlank { null }),
+                )
+                "Notice" -> MessageContent.Notice(
+                    when (k.optString("notice")) {
+                        "Business" -> NoticeKind.BUSINESS
+                        "MetaAi" -> NoticeKind.META_AI
+                        "OneTimeCode" -> NoticeKind.ONE_TIME_CODE
+                        else -> NoticeKind.ENCRYPTION
+                    },
+                )
+                "Unsupported" -> MessageContent.Unsupported(k.optString("label"))
+                "Unavailable" -> MessageContent.Unavailable
+                "Other" -> MessageContent.Other(k.optString("label"))
+                else -> MessageContent.Text
+            }
+            val reactions = m.optJSONArray("reactions")?.let { a ->
+                (0 until a.length()).map { idx ->
+                    val r = a.getJSONObject(idx)
+                    ReactionCount(r.optString("emoji"), r.optInt("count"))
+                }
+            }.orEmpty()
+            val mentions = m.optJSONArray("mentions")?.let { a -> (0 until a.length()).map { a.optString(it) } }.orEmpty()
+            val linkPreview = m.optJSONObject("link_preview")?.let { lp ->
+                LinkPreview(
+                    title = lp.optString("title"),
+                    description = lp.optString("description"),
+                    url = lp.optString("url"),
+                    thumbnailB64 = lp.optString("thumbnail").ifBlank { null },
+                )
+            }
+            val thumb = m.optString("photo_thumbnail")
+                .ifBlank { m.optString("video_thumbnail") }
+                .ifBlank { m.optString("sticker_thumbnail") }
+                .ifBlank { m.optString("document_thumbnail") }
+                .ifBlank { m.optString("location_thumbnail") }
+                .ifBlank { null }
+            return Message(
+                id = m.optString("id"),
+                chatJid = m.optString("chat_jid"),
+                serverId = if (m.isNull("server_id")) null else m.optLong("server_id"),
+                sender = m.optString("sender").ifBlank { null },
+                senderJid = m.optString("sender_jid").ifBlank { null },
+                body = m.optString("body"),
+                timestamp = m.optLong("timestamp"),
+                fromMe = m.optBoolean("from_me"),
+                content = content,
+                delivery = m.optString("delivery").ifBlank { null }?.let { runCatching { DeliveryState.valueOf(it.uppercase()) }.getOrNull() },
+                reactions = reactions,
+                myReaction = m.optString("my_reaction").ifBlank { null },
+                viewsCount = if (m.isNull("views_count")) null else m.optLong("views_count"),
+                quotedId = m.optString("quoted_id").ifBlank { null },
+                quotedSender = m.optString("quoted_sender").ifBlank { null },
+                quotedBody = m.optString("quoted_body").ifBlank { null },
+                linkPreview = linkPreview,
+                edited = m.optBoolean("edited"),
+                forwarded = m.optBoolean("forwarded"),
+                forwardingScore = m.optInt("forwarding_score"),
+                starred = m.optBoolean("starred"),
+                pinned = m.optBoolean("pinned"),
+                viewOnce = m.optBoolean("view_once"),
+                expiresAt = m.optLong("expires_at"),
+                mentions = mentions,
+                thumbnailB64 = thumb,
+                commentParentId = m.optString("comment_parent_id").ifBlank { null },
+            )
+        }
     }
 }

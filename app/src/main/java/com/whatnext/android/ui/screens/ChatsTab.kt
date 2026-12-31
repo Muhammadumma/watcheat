@@ -50,6 +50,7 @@ fun ChatsTab(
     onOpenAccountMenu: () -> Unit,
     onOpenGlobalSearch: () -> Unit,
     onConnectLiveWhatsapp: () -> Unit = {},
+    onRefreshSync: () -> Unit = {},
     onFilterChange: (ChatFilter) -> Unit,
     onLabelSelect: (String?) -> Unit,
     onSearchChange: (String) -> Unit,
@@ -123,6 +124,9 @@ fun ChatsTab(
                             DropdownMenuItem(text = { Text(WhatNextStrings.t("profile.starred_messages", locale), color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenStarred() })
                             DropdownMenuItem(text = { Text(WhatNextStrings.t("business.tools", locale), color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenBusinessTools() })
                             DropdownMenuItem(text = { Text(WhatNextStrings.t("shell.action_payments", locale), color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenPayments() })
+                            if (!state.isDemo && !state.isLocalOnly) {
+                                DropdownMenuItem(text = { Text("Refresh sync", color = colors.textPrimary) }, onClick = { showTopMenu = false; onRefreshSync() })
+                            }
                             DropdownMenuItem(text = { Text(WhatNextStrings.t("nav.settings", locale), color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenSettings() })
                         }
                     }
@@ -178,6 +182,40 @@ fun ChatsTab(
                 ) {
                     Icon(Icons.Filled.Info, contentDescription = null, tint = colors.textPrimary, modifier = Modifier.size(16.dp))
                     Text(text, color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+
+            // History sync progress banner
+            if (!state.isDemo && !state.isLocalOnly && (state.isSyncingHistory || (state.syncPercent != null && state.syncPercent < 100))) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.chipActive)
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CircularProgressIndicator(
+                        color = colors.accent,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        val pctText = state.syncPercent?.let { " $it%" } ?: ""
+                        Text(
+                            text = "Syncing WhatsApp chats…$pctText",
+                            color = colors.textPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        if (state.chats.isEmpty()) {
+                            Text(
+                                text = "Keep WhatsApp open on your phone for a moment",
+                                color = colors.textSecondary,
+                                fontSize = 11.5.sp,
+                            )
+                        }
+                    }
                 }
             }
 
@@ -260,11 +298,50 @@ fun ChatsTab(
                 }
                 if (visibleChats.isEmpty()) {
                     item {
-                        EmptyPlaceholder(
-                            icon = Icons.Filled.ChatBubbleOutline,
-                            title = if (q.isNotEmpty()) "No chats matching \"$q\"" else "No chats yet",
-                            subtitle = if (q.isNotEmpty()) "Try a different keyword or clear the search." else "Tap the button below to start a conversation.",
-                        )
+                        if (q.isEmpty() && !state.isDemo && !state.isLocalOnly && (state.isSyncingHistory || state.connectionBanner == ConnectionBannerState.RECONNECTING)) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 64.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                CircularProgressIndicator(color = colors.accent, strokeWidth = 3.dp)
+                                Text(
+                                    text = "Syncing your WhatsApp chats…${state.syncPercent?.let { " ($it%)" } ?: ""}",
+                                    color = colors.textPrimary,
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = "Keep WhatsApp open on your phone for a moment while your recent chats transfer.",
+                                    color = colors.textSecondary,
+                                    fontSize = 13.5.sp,
+                                )
+                                OutlinedButton(onClick = onRefreshSync) {
+                                    Text("Refresh sync", color = colors.accent)
+                                }
+                            }
+                        } else if (q.isEmpty() && !state.isDemo && !state.isLocalOnly) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 48.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                EmptyPlaceholder(
+                                    icon = Icons.Filled.ChatBubbleOutline,
+                                    title = "No chats yet",
+                                    subtitle = "Tap Refresh sync to pull your WhatsApp chats, or start a new conversation.",
+                                )
+                                OutlinedButton(onClick = onRefreshSync) {
+                                    Text("Sync / Refresh", color = colors.accent)
+                                }
+                            }
+                        } else {
+                            EmptyPlaceholder(
+                                icon = Icons.Filled.ChatBubbleOutline,
+                                title = if (q.isNotEmpty()) "No chats matching \"$q\"" else "No chats yet",
+                                subtitle = if (q.isNotEmpty()) "Try a different keyword or clear the search." else "Tap the button below to start a conversation.",
+                            )
+                        }
                     }
                 } else {
                     items(visibleChats, key = { it.jid }) { chat ->

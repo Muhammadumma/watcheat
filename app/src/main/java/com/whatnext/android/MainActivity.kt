@@ -27,8 +27,8 @@ class MainActivity : ComponentActivity() {
             val state by repo.state.collectAsState()
 
             LaunchedEffect(Unit) {
-                if (!state.isLinked && !state.isDemo) {
-                    repo.ensureLiveSessionStarted(connectQr = true)
+                if (!state.isDemo && !state.isLocalOnly) {
+                    repo.ensureLiveSessionStarted(connectQr = !state.hasSavedSession)
                 }
             }
 

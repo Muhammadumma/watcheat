@@ -56,15 +56,18 @@ fun MainShell(repo: WhatNextRepository, state: AppState) {
     Box(modifier = Modifier.fillMaxSize().background(colors.bgPanel).systemBarsPadding()) {
         when (val r = route) {
             is OverlayRoute.Conversation -> {
-                DisposableEffect(r.chatJid) {
-                    repo.setActiveOpenChat(r.chatJid)
-                    onDispose { repo.setActiveOpenChat(null) }
-                }
                 val chat = state.chats.firstOrNull { it.jid == r.chatJid }
                     ?: state.channels.firstOrNull { it.jid == r.chatJid }?.let {
                         Chat(it.jid, it.name, ChatKind.CHANNEL, "${it.followers} followers", it.lastPost, verified = it.verified)
                     }
                     ?: Chat(r.chatJid, r.chatJid.substringBefore('@'), ChatKind.DM)
+                LaunchedEffect(r.chatJid) {
+                    repo.onOpenConversation(chat.jid, chat.kind)
+                }
+                DisposableEffect(r.chatJid) {
+                    repo.setActiveOpenChat(r.chatJid)
+                    onDispose { repo.setActiveOpenChat(null) }
+                }
                 ConversationScreen(
                     chat = chat,
                     state = state,
@@ -91,6 +94,8 @@ fun MainShell(repo: WhatNextRepository, state: AppState) {
                     onClearChat = { repo.clearChat(chat.jid) },
                     onFollowChannel = { ch -> repo.followChannel(ch) },
                     onShowToast = { repo.showToast(it) },
+                    onRequestMediaDownload = { msg -> repo.requestMediaDownload(chat.jid, msg) },
+                    onLoadOlderMessages = { repo.loadOlderMessages(chat.jid) },
                 )
             }
 
@@ -99,6 +104,7 @@ fun MainShell(repo: WhatNextRepository, state: AppState) {
                     ?: Chat(r.chatJid, r.chatJid.substringBefore('@'), ChatKind.DM)
                 LaunchedEffect(chat.jid) {
                     if (chat.kind == ChatKind.GROUP) repo.loadGroupDetails(chat.jid)
+                    else if (chat.kind == ChatKind.DM) repo.loadContactOrBusinessInfo(chat.jid)
                 }
                 ChatInfoScreen(
                     chat = chat,
@@ -239,6 +245,7 @@ fun MainShell(repo: WhatNextRepository, state: AppState) {
                                 onOpenAccountMenu = { showAccountSheet = true },
                                 onOpenGlobalSearch = { route = OverlayRoute.GlobalSearch },
                                 onConnectLiveWhatsapp = { repo.switchToLiveWhatsappConnect() },
+                                onRefreshSync = repo::refreshSync,
                                 onFilterChange = repo::setChatFilter,
                                 onLabelSelect = repo::setSelectedLabel,
                                 onSearchChange = repo::setSearchQuery,

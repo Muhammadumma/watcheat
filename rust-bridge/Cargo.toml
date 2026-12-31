@@ -33,6 +33,3 @@ opt-level = "z"
 lto = "thin"
 codegen-units = 1
 strip = true
-
-[patch."https://github.com/oxidezap/whatsapp-rust"]
-whatsapp-rust = { path = "C:/AndroidToolchain/whatsapp-rust-src/whatsapp-rust-f326af669b36263a23ecbf682ab64580098b1faa" }
