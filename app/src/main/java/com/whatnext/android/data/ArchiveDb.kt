@@ -365,14 +365,6 @@ class ArchiveDb(context: Context, slot: String) :
             writableDatabase.delete("messages", "chat_jid = ? AND starred = 0", arrayOf(jid))
         } else {
             writableDatabase.delete("messages", "chat_jid = ?", arrayOf(jid))
-        if (oldVersion < 4) {
-            runCatching { db.execSQL("ALTER TABLE chats ADD COLUMN device_contact_name TEXT") }
-            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN media_ref_json TEXT") }
-            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN media_sha256 TEXT") }
-            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN download_state TEXT NOT NULL DEFAULT 'NONE'") }
-            runCatching { db.execSQL("ALTER TABLE statuses ADD COLUMN media_ref_json TEXT") }
-            runCatching { db.execSQL("ALTER TABLE statuses ADD COLUMN media_sha256 TEXT") }
-            runCatching { db.execSQL("ALTER TABLE statuses ADD COLUMN download_state TEXT NOT NULL DEFAULT 'NONE'") }
         }
     }
 
@@ -561,14 +553,6 @@ class ArchiveDb(context: Context, slot: String) :
             writableDatabase.insertWithOnConflict("chat_labels", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         } else {
             writableDatabase.delete("chat_labels", "chat_jid = ? AND label_id = ?", arrayOf(chatJid, labelId))
-        if (oldVersion < 4) {
-            runCatching { db.execSQL("ALTER TABLE chats ADD COLUMN device_contact_name TEXT") }
-            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN media_ref_json TEXT") }
-            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN media_sha256 TEXT") }
-            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN download_state TEXT NOT NULL DEFAULT 'NONE'") }
-            runCatching { db.execSQL("ALTER TABLE statuses ADD COLUMN media_ref_json TEXT") }
-            runCatching { db.execSQL("ALTER TABLE statuses ADD COLUMN media_sha256 TEXT") }
-            runCatching { db.execSQL("ALTER TABLE statuses ADD COLUMN download_state TEXT NOT NULL DEFAULT 'NONE'") }
         }
     }
 
@@ -960,14 +944,6 @@ class ArchiveDb(context: Context, slot: String) :
             "Unsupported" -> MessageContent.Unsupported(o.optString("l"))
             "Unavailable" -> MessageContent.Unavailable
             else -> MessageContent.Text
-        if (oldVersion < 4) {
-            runCatching { db.execSQL("ALTER TABLE chats ADD COLUMN device_contact_name TEXT") }
-            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN media_ref_json TEXT") }
-            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN media_sha256 TEXT") }
-            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN download_state TEXT NOT NULL DEFAULT 'NONE'") }
-            runCatching { db.execSQL("ALTER TABLE statuses ADD COLUMN media_ref_json TEXT") }
-            runCatching { db.execSQL("ALTER TABLE statuses ADD COLUMN media_sha256 TEXT") }
-            runCatching { db.execSQL("ALTER TABLE statuses ADD COLUMN download_state TEXT NOT NULL DEFAULT 'NONE'") }
         }
     }.getOrDefault(MessageContent.Text)
 
