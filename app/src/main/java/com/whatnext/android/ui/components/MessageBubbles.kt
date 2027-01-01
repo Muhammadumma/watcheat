@@ -80,6 +80,9 @@ fun MessageBubble(
     isGroup: Boolean,
     isChannel: Boolean,
     highlighted: Boolean = false,
+    selected: Boolean = false,
+    senderPhotoB64: String? = null,
+    onClick: () -> Unit = {},
     onLongClick: () -> Unit,
     onQuoteClick: (String) -> Unit,
     onReactionClick: (String) -> Unit,
@@ -88,6 +91,8 @@ fun MessageBubble(
     onInteractiveClick: (InteractiveButton) -> Unit,
     onOpenOrder: (MessageContent.Order) -> Unit,
     onOpenMedia: (Message) -> Unit,
+    onRequestMediaDownload: (Message) -> Unit = {},
+    onViewOnceTap: () -> Unit = {},
 ) {
     val colors = LocalWhatNextColors.current
     val uriHandler = LocalUriHandler.current
@@ -98,13 +103,18 @@ fun MessageBubble(
     }
 
     val bubbleShape = RoundedCornerShape(
-        topStart = colors.radius.bubble.dp,
-        topEnd = colors.radius.bubble.dp,
-        bottomStart = if (msg.fromMe) colors.radius.bubble.dp else 4.dp,
-        bottomEnd = if (msg.fromMe) 4.dp else colors.radius.bubble.dp,
+        topStart = 12.dp,
+        topEnd = 12.dp,
+        bottomStart = if (msg.fromMe) 12.dp else 3.dp,
+        bottomEnd = if (msg.fromMe) 3.dp else 12.dp,
     )
-    val baseFill = if (msg.fromMe) colors.bubbleOut else colors.bubbleIn
-    val highlightMod = if (highlighted) Modifier.border(2.dp, colors.accent, bubbleShape) else Modifier
+    // Authentic restrained WhatsApp bubble colors
+    val baseFill = if (msg.fromMe) {
+        if (colors.isDark) Color(0xFF005C4B) else Color(0xFFE7FFDB)
+    } else {
+        if (colors.isDark) Color(0xFF1F2C34) else Color(0xFFFFFFFF)
+    }
+    val highlightMod = if (highlighted) Modifier.border(1.5.dp, colors.accent, bubbleShape) else Modifier
     val bubbleBgMod = if (msg.fromMe && colors.gradient != null) {
         Modifier.background(Brush.linearGradient(listOf(colors.gradient.from.copy(alpha = 0.45f), colors.gradient.to.copy(alpha = 0.45f))), bubbleShape)
     } else {
@@ -114,18 +124,22 @@ fun MessageBubble(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 2.dp),
+            .background(if (selected) colors.accent.copy(alpha = 0.16f) else Color.Transparent)
+            .padding(horizontal = 8.dp, vertical = 1.5.dp),
         horizontalAlignment = if (msg.fromMe) Alignment.End else Alignment.Start,
     ) {
-        Column(
+        Surface(
+            shape = bubbleShape,
+            color = Color.Transparent,
+            shadowElevation = if (colors.isDark) 0.dp else 0.7.dp,
             modifier = Modifier
-                .widthIn(min = 96.dp, max = 304.dp)
-                .clip(bubbleShape)
+                .widthIn(min = 68.dp, max = 286.dp)
                 .then(bubbleBgMod)
                 .then(highlightMod)
-                .combinedClickable(onClick = {}, onLongClick = onLongClick)
-                .padding(horizontal = 9.dp, vertical = 6.dp),
+                .clip(bubbleShape)
+                .combinedClickable(onClick = onClick, onLongClick = onLongClick),
         ) {
+            Column(modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)) {
             if (isGroup && !msg.fromMe && !msg.sender.isNullOrBlank()) {
                 val senderColor = colors.avatarPair(msg.sender.hashCode()).glyph
                 Text(msg.sender, color = senderColor, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -173,21 +187,28 @@ fun MessageBubble(
             } else if (msg.viewOnce) {
                 Row(
                     modifier = Modifier
-                        .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
-                        .background(colors.bgPanel.copy(alpha = 0.3f))
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                        .clickable { onViewOnceTap() }
+                        .padding(horizontal = 6.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Box(Modifier.size(26.dp).border(1.5.dp, colors.accent, CircleShape), contentAlignment = Alignment.Center) {
-                        Text("1", color = colors.accent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Box(Modifier.size(22.dp).border(1.5.dp, colors.accent, CircleShape), contentAlignment = Alignment.Center) {
+                        Text("1", color = colors.accent, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
                     }
-                    Text("View once message", color = colors.textPrimary, fontSize = 14.sp, fontStyle = FontStyle.Italic)
+                    val voLabel = when (val c = msg.content) {
+                        is MessageContent.Media -> when (c.mediaKind) {
+                            MediaKind.VIDEO -> "Video (view once)"
+                            MediaKind.VOICE, MediaKind.AUDIO -> "Voice message (view once)"
+                            else -> "Photo (view once)"
+                        }
+                        else -> "View once message"
+                    }
+                    Text(voLabel, color = colors.textPrimary, fontSize = 13.5.sp, fontStyle = FontStyle.Italic)
                 }
             } else {
                 when (val c = msg.content) {
-                    is MessageContent.Media -> MediaContentBlock(msg, c, onOpenMedia)
+                    is MessageContent.Media -> MediaContentBlock(msg, c, senderPhotoB64, onOpenMedia, onRequestMediaDownload)
                     is MessageContent.Poll -> PollContentBlock(c, onVotePoll)
                     is MessageContent.Event -> EventContentBlock(c, onRsvpEvent)
                     is MessageContent.Location -> LocationContentBlock(c) {
@@ -265,7 +286,8 @@ fun MessageBubble(
                 if (msg.starred) Icon(Icons.Filled.Star, contentDescription = null, tint = colors.textFaint, modifier = Modifier.size(12.dp))
                 if (msg.edited) Text("Edited", color = colors.textFaint, fontSize = 10.5.sp, fontStyle = FontStyle.Italic)
                 Text(FormatUtils.formatClock(msg.timestamp), color = colors.textFaint, fontSize = 10.5.sp)
-                if (msg.fromMe && !isChannel) DeliveryTicks(msg.delivery, size = 15.dp)
+                if (msg.fromMe && !isChannel) DeliveryTicks(msg.delivery, size = 14.dp)
+            }
             }
         }
 
@@ -297,20 +319,27 @@ fun MessageBubble(
 }
 
 @Composable
-private fun MediaContentBlock(msg: Message, c: MessageContent.Media, onOpen: (Message) -> Unit) {
+private fun MediaContentBlock(
+    msg: Message,
+    c: MessageContent.Media,
+    senderPhotoB64: String?,
+    onOpen: (Message) -> Unit,
+    onRequestDownload: (Message) -> Unit,
+) {
     val colors = LocalWhatNextColors.current
     when (c.mediaKind) {
         MediaKind.PHOTO, MediaKind.VIDEO -> {
-            val fileBmp = rememberFileBitmap(c.localPath)
+            val fileBmp = rememberFileBitmap(if (c.mediaKind == MediaKind.PHOTO) c.localPath else null)
             val assetBmp = rememberAssetBitmap(c.assetName)
             val b64Bmp = rememberBase64Bitmap(msg.thumbnailB64)
             val bmp = fileBmp ?: assetBmp ?: b64Bmp
+            val isCached = !c.localPath.isNullOrBlank() && java.io.File(c.localPath).exists()
             Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 140.dp, max = 260.dp)
-                    .padding(bottom = 4.dp)
-                    .clip(RoundedCornerShape(8.dp))
+                    .widthIn(min = 180.dp, max = 264.dp)
+                    .heightIn(min = 128.dp, max = 240.dp)
+                    .padding(bottom = 3.dp)
+                    .clip(RoundedCornerShape(9.dp))
                     .background(colors.bgTile)
                     .clickable { onOpen(msg) },
                 contentAlignment = Alignment.Center,
@@ -318,81 +347,74 @@ private fun MediaContentBlock(msg: Message, c: MessageContent.Media, onOpen: (Me
                 if (bmp != null) {
                     Image(bmp.asImageBitmap(), contentDescription = c.caption, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                 } else {
-                    Icon(if (c.mediaKind == MediaKind.VIDEO) Icons.Filled.Videocam else Icons.Filled.Image, contentDescription = null, tint = colors.textSecondary, modifier = Modifier.size(44.dp))
+                    Icon(if (c.mediaKind == MediaKind.VIDEO) Icons.Filled.Videocam else Icons.Filled.Image, contentDescription = null, tint = colors.textSecondary, modifier = Modifier.size(40.dp))
                 }
                 if (c.mediaKind == MediaKind.VIDEO) {
-                    Box(Modifier.size(48.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.55f)), contentAlignment = Alignment.Center) {
-                        Icon(Icons.Filled.PlayArrow, contentDescription = "Play", tint = Color.White, modifier = Modifier.size(30.dp))
+                    Box(Modifier.size(44.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.55f)), contentAlignment = Alignment.Center) {
+                        Icon(if (isCached || c.downloadState != MediaDownloadState.DOWNLOADING) Icons.Filled.PlayArrow else Icons.Filled.Download, contentDescription = "Play", tint = Color.White, modifier = Modifier.size(26.dp))
                     }
                     if (c.seconds > 0) {
                         Text(
                             FormatUtils.formatDuration(c.seconds),
                             color = Color.White,
-                            fontSize = 11.sp,
+                            fontSize = 10.5.sp,
                             modifier = Modifier.align(Alignment.BottomStart).padding(6.dp).clip(RoundedCornerShape(6.dp)).background(Color.Black.copy(alpha = 0.6f)).padding(horizontal = 6.dp, vertical = 2.dp),
                         )
                     }
                 }
+                if (!isCached && c.downloadState == MediaDownloadState.DOWNLOADING) {
+                    Box(Modifier.size(34.dp).align(Alignment.TopEnd).padding(6.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.55f)), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                    }
+                } else if (!isCached && c.downloadState == MediaDownloadState.FAILED) {
+                    Surface(
+                        color = Color.Black.copy(alpha = 0.68f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.align(Alignment.TopEnd).padding(6.dp).clickable { onRequestDownload(msg) },
+                    ) {
+                        Text("Retry", color = Color.White, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp))
+                    }
+                } else if (isCached && c.mediaKind == MediaKind.PHOTO) {
+                    // Subtle offline availability dot only for un-thumbnailed or quick visual clarity
+                }
             }
         }
         MediaKind.VOICE, MediaKind.AUDIO -> {
-            var playing by remember { mutableStateOf(false) }
-            var progress by remember { mutableFloatStateOf(0f) }
-            var speedIdx by remember { mutableIntStateOf(0) }
-            val speeds = listOf("1x", "1.5x", "2x")
-            LaunchedEffect(playing, speedIdx) {
-                if (playing) {
-                    while (progress < 1f) {
-                        delay(100L)
-                        progress += 0.01f * (when (speedIdx) { 1 -> 1.5f; 2 -> 2f; else -> 1f })
-                    }
-                    playing = false
-                    progress = 0f
-                }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                IconButton(onClick = { playing = !playing }, modifier = Modifier.size(36.dp).clip(CircleShape).background(colors.accent.copy(alpha = 0.2f))) {
-                    Icon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, contentDescription = "Play", tint = colors.accent)
-                }
-                Column(modifier = Modifier.weight(1f)) {
-                    val bars = c.waveform.ifEmpty { List(20) { i -> 0.25f + (i % 5) * 0.14f } }
-                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically, modifier = Modifier.height(22.dp)) {
-                        bars.forEachIndexed { idx, amp ->
-                            val active = idx.toFloat() / bars.size <= progress
-                            Box(
-                                Modifier.width(3.dp).height((amp.coerceIn(0.18f, 1f) * 20f).dp).clip(RoundedCornerShape(2.dp)).background(if (active) colors.accent else colors.textFaint.copy(alpha = 0.55f)),
-                            )
-                        }
-                    }
-                    Text(FormatUtils.formatDuration(c.seconds), color = colors.textFaint, fontSize = 11.sp)
-                }
-                Box(
-                    modifier = Modifier.clip(RoundedCornerShape(10.dp)).background(colors.bgPanel.copy(alpha = 0.45f)).clickable { speedIdx = (speedIdx + 1) % speeds.size }.padding(horizontal = 7.dp, vertical = 3.dp),
-                ) {
-                    Text(speeds[speedIdx], color = colors.textPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                }
-            }
+            VoiceNotePlayer(
+                msg = msg,
+                media = c,
+                senderPhotoB64 = senderPhotoB64,
+                senderName = msg.sender ?: "Contact",
+                onRequestDownload = onRequestDownload,
+            )
         }
         MediaKind.DOCUMENT -> {
+            val isCached = !c.localPath.isNullOrBlank() && java.io.File(c.localPath).exists()
             Row(
-                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(colors.bgPanel.copy(alpha = 0.38f)).padding(10.dp),
+                modifier = Modifier
+                    .widthIn(min = 190.dp, max = 264.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(colors.bgPanel.copy(alpha = 0.25f))
+                    .clickable { if (isCached) onOpen(msg) else onRequestDownload(msg) }
+                    .padding(9.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(9.dp),
             ) {
-                Icon(Icons.Filled.Description, contentDescription = null, tint = colors.accent, modifier = Modifier.size(30.dp))
+                Icon(Icons.Filled.Description, contentDescription = null, tint = colors.accent, modifier = Modifier.size(28.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(c.fileName ?: c.caption.ifBlank { "Document" }, color = colors.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(c.fileName ?: c.caption.ifBlank { "Document" }, color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     val meta = buildList {
                         if (c.pageCount != null && c.pageCount > 0) add("${c.pageCount} pages")
                         if (c.sizeBytes > 0) add(FormatUtils.formatBytes(c.sizeBytes))
+                        if (isCached) add("Saved")
                     }.joinToString(" • ")
                     if (meta.isNotEmpty()) Text(meta, color = colors.textSecondary, fontSize = 11.sp)
                 }
-                Icon(Icons.Filled.Download, contentDescription = "Download", tint = colors.textSecondary, modifier = Modifier.size(20.dp))
+                if (c.downloadState == MediaDownloadState.DOWNLOADING) {
+                    CircularProgressIndicator(color = colors.accent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                } else {
+                    Icon(if (isCached) Icons.Filled.CheckCircle else Icons.Filled.Download, contentDescription = null, tint = if (isCached) colors.accent else colors.textSecondary, modifier = Modifier.size(18.dp))
+                }
             }
         }
         MediaKind.STICKER -> {

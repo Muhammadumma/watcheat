@@ -1,6 +1,8 @@
 package com.whatnext.android
 
 import com.whatnext.android.contacts.ContactNameResolver
+import com.whatnext.android.contacts.DeviceContactsLookup
+import com.whatnext.android.data.MediaPersistenceManager
 import com.whatnext.android.data.WhatNextRepository
 import com.whatnext.android.model.*
 import com.whatnext.android.status.StatusMediaManager
@@ -246,5 +248,87 @@ class StudioAndFeaturesUnitTests {
         assertEquals(1700000000L, res.nextState.chats.single().lastSeen)
         assertEquals("/tmp/status_vid.mp4", res.nextState.statuses.single().localPath)
         assertFalse(res.nextState.statuses.single().mediaLoading)
+    }
+
+    @Test
+    fun device_contact_normalization_and_priority_work() {
+        val deviceMap = mapOf(
+            "08148413024" to "Second Father",
+            "8148413024" to "Second Father",
+        )
+        assertEquals(
+            "Second Father",
+            DeviceContactsLookup.lookupNameForJidOrPhone(deviceMap, "2348148413024@s.whatsapp.net", "+2348148413024"),
+        )
+        val chat = Chat(
+            jid = "2348148413024@s.whatsapp.net",
+            title = "alyusbm.com",
+            deviceContactName = "Second Father",
+            pushName = "alyusbm.com",
+            phoneNumber = "+2348148413024",
+        )
+        // Saved/device contact name overrides WhatsApp push name by default
+        assertEquals("Second Father", ContactNameResolver.resolve(chat, ContactNameFormat.SAVED_NAME).primary)
+        // Custom name overrides device contact name
+        val customized = chat.copy(customDisplayName = "Daddy")
+        assertEquals("Daddy", ContactNameResolver.resolve(customized, ContactNameFormat.SAVED_NAME).primary)
+    }
+
+    @Test
+    fun status_fetch_failure_clears_loading_and_falls_back_honestly() {
+        val withThumb = StatusPost(
+            id = "ST_THUMB",
+            authorJid = "111@s.whatsapp.net",
+            authorName = "Ali",
+            isPhoto = true,
+            thumbnailB64 = "AAAA",
+            mediaLoading = true,
+            mediaState = MediaDownloadState.DOWNLOADING,
+        )
+        val noThumb = StatusPost(
+            id = "ST_EMPTY",
+            authorJid = "222@s.whatsapp.net",
+            authorName = "Bala",
+            isVideo = true,
+            mediaLoading = true,
+            mediaState = MediaDownloadState.DOWNLOADING,
+        )
+        val batch = JSONArray()
+            .put(
+                JSONObject()
+                    .put("type", "PhotoFetchFailed")
+                    .put("chat_jid", WhatNextRepository.STATUS_BROADCAST_JID)
+                    .put("message_id", "ST_THUMB")
+                    .put("message", "expired"),
+            )
+            .put(
+                JSONObject()
+                    .put("type", "VideoFetchFailed")
+                    .put("chat_jid", WhatNextRepository.STATUS_BROADCAST_JID)
+                    .put("message_id", "ST_EMPTY")
+                    .put("message", "network error"),
+            )
+        val res = WhatNextRepository.applyBridgeEventBatch(AppState(statuses = listOf(withThumb, noThumb)), batch)
+        val s1 = res.nextState.statuses.first { it.id == "ST_THUMB" }
+        val s2 = res.nextState.statuses.first { it.id == "ST_EMPTY" }
+        assertFalse(s1.mediaLoading)
+        assertEquals(MediaDownloadState.PREVIEW_ONLY, s1.mediaState)
+        assertFalse(s2.mediaLoading)
+        assertEquals(MediaDownloadState.FAILED, s2.mediaState)
+        assertEquals("network error", s2.mediaError)
+    }
+
+    @Test
+    fun media_persistence_sha256_and_stable_filename() {
+        val h1 = MediaPersistenceManager.sha256Hex("hello".toByteArray())
+        val h2 = MediaPersistenceManager.sha256Hex("hello".toByteArray())
+        val h3 = MediaPersistenceManager.sha256Hex("world".toByteArray())
+        assertEquals(h1, h2)
+        assertNotEquals(h1, h3)
+        assertEquals(64, h1.length)
+        val fname = MediaPersistenceManager.stableFileName("status@broadcast", "ABC/123:45", ".JPG")
+        assertFalse(fname.contains('/'))
+        assertFalse(fname.contains('@'))
+        assertTrue(fname.endsWith(".jpg"))
     }
 }

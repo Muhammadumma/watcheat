@@ -1,8 +1,5 @@
 package com.whatnext.android.ui.screens
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -38,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.whatnext.android.contacts.ContactNameResolver
 import com.whatnext.android.model.*
 import com.whatnext.android.status.SavedStatusMedia
 import com.whatnext.android.status.StatusMediaManager
@@ -51,6 +49,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
+/**
+ * Clean WhatsApp-inspired Updates tab matching Screenshot 11:
+ *   - Compact header: Updates, Search, Overflow (Status privacy, Saved media, Explore/Create channel)
+ *   - Compact Status section: My Status / Add status (+ badge), Recent updates (green ring),
+ *     Viewed updates (muted ring), collapsible Muted updates
+ *   - Channels list below
+ *   - Dual FABs: small pencil (text status) + primary camera (opens minimal AddStatusSheet + Studio)
+ */
 @Composable
 fun UpdatesTab(
     state: AppState,
@@ -61,11 +67,12 @@ fun UpdatesTab(
     onPostMediaStatus: (MediaKind, ByteArray, String, String, String?, Int) -> Unit = { _, _, _, _, _, _ -> },
     onMarkStatusSeen: (String) -> Unit,
     onRequestStatusMedia: (StatusPost) -> Unit = {},
+    onCancelStatusMedia: (String) -> Unit = {},
     onToggleStatusHeart: (String) -> Unit,
     onReplyStatus: (String, String) -> Unit,
     onToggleStatusMute: (String) -> Unit = {},
     onUpdateStatusPrivacy: (StatusAudienceMode) -> Unit = {},
-    onCreateStatusInStudio: () -> Unit = {},
+    onOpenAddStatusPicker: () -> Unit = {},
     onOpenMediaInStudio: (File, Boolean) -> Unit = { _, _ -> },
     onShowToast: (String) -> Unit = {},
 ) {
@@ -80,59 +87,48 @@ fun UpdatesTab(
     var showDirectory by remember { mutableStateOf(false) }
     var showMuted by remember { mutableStateOf(false) }
     var showStatusPrivacy by remember { mutableStateOf(false) }
-    var showBatchSaveMode by remember { mutableStateOf(false) }
-    val selectedBatchIds = remember { mutableStateListOf<String>() }
-    var batchProgress by remember { mutableStateOf<Pair<Int, Int>?>(null) }
-    var savedMedia by remember { mutableStateOf(StatusMediaManager.listSavedStatusMedia(context)) }
+    var showSavedSheet by remember { mutableStateOf(false) }
+    var showMenu by remember { mutableStateOf(false) }
+    var showSearch by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var savedMedia by remember { mutableStateOf(emptyList<SavedStatusMedia>()) }
     var renamingFile by remember { mutableStateOf<SavedStatusMedia?>(null) }
-    var channelQuery by remember { mutableStateOf("") }
     var dirCategory by remember { mutableStateOf("Most active") }
 
-    val mediaPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null) {
-            scope.launch {
-                val imported = withContext(Dispatchers.IO) {
-                    StatusMediaManager.importSelectedMediaToAppFolder(context, uri)
-                }
-                if (imported != null) {
-                    savedMedia = StatusMediaManager.listSavedStatusMedia(context)
-                    onShowToast("Imported ${imported.name} (selected by you)")
-                } else {
-                    onShowToast("Could not import selected media")
-                }
-            }
-        }
-    }
+    val authorPhotos = remember(state.chats) { state.chats.associate { it.jid to it.photoB64 } }
+    val nameFormat = state.settings.contactNameFormat
 
-    val authorPhotos = remember(state.chats) {
-        state.chats.associate { it.jid to it.photoB64 }
-    }
+    fun resolveAuthorName(st: StatusPost): String =
+        if (st.fromMe) "My status"
+        else ContactNameResolver.resolveForJid(state.chats, st.authorJid, nameFormat, st.authorName)
 
     val ownStatuses = remember(state.statuses) { state.statuses.filter { it.fromMe }.sortedBy { it.timestamp } }
-    val recentGroups = remember(state.statuses) {
+    val recentGroups = remember(state.statuses, searchQuery, state.chats, nameFormat) {
         state.statuses.filter { !it.fromMe && !it.muted && !it.seen }
             .groupBy { it.authorJid }
             .values
             .map { list -> list.sortedBy { it.timestamp } }
+            .filter { grp ->
+                searchQuery.isBlank() || resolveAuthorName(grp.last()).contains(searchQuery, ignoreCase = true)
+            }
             .sortedByDescending { it.last().timestamp }
     }
-    val viewedGroups = remember(state.statuses) {
+    val viewedGroups = remember(state.statuses, searchQuery, state.chats, nameFormat) {
         state.statuses.filter { !it.fromMe && !it.muted && it.seen }
             .groupBy { it.authorJid }
             .values
             .map { list -> list.sortedBy { it.timestamp } }
+            .filter { grp ->
+                searchQuery.isBlank() || resolveAuthorName(grp.last()).contains(searchQuery, ignoreCase = true)
+            }
             .sortedByDescending { it.last().timestamp }
     }
     val mutedStatuses = remember(state.statuses) { state.statuses.filter { !it.fromMe && it.muted } }
-    val saveableStatuses = remember(state.statuses) {
-        state.statuses.filter { it.isPhoto || it.isVideo || !it.localPath.isNullOrBlank() || !it.thumbnailB64.isNullOrBlank() }
-    }
-    val filteredChannels = remember(state.channels, channelQuery) {
-        if (channelQuery.isBlank()) state.channels
-        else state.channels.filter { it.name.contains(channelQuery, ignoreCase = true) }
+    val filteredChannels = remember(state.channels, searchQuery) {
+        if (searchQuery.isBlank()) state.channels
+        else state.channels.filter { it.name.contains(searchQuery, ignoreCase = true) }
     }
 
-    // Keep active viewer list synced with live state updates (e.g. full-res media finish downloading)
     val activeViewerItems = viewerItems?.map { old ->
         state.statuses.firstOrNull { it.id == old.id } ?: old
     }
@@ -144,217 +140,198 @@ fun UpdatesTab(
     }
 
     Box(modifier = Modifier.fillMaxSize().background(colors.bgPanel)) {
-        LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 120.dp)) {
+        LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 128.dp)) {
             item {
                 Row(
-                    modifier = Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 16.dp),
+                    modifier = Modifier.fillMaxWidth().height(54.dp).padding(horizontal = 16.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text("Updates", color = colors.textPrimary, fontSize = 23.sp, fontWeight = FontWeight.Bold)
+                    Text("Updates", color = colors.textPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                     Row {
-                        IconButton(onClick = { showBatchSaveMode = !showBatchSaveMode; if (!showBatchSaveMode) selectedBatchIds.clear() }) {
-                            Icon(Icons.Filled.Checklist, contentDescription = "Batch save", tint = if (showBatchSaveMode) colors.accent else colors.textPrimary)
+                        IconButton(onClick = { showSearch = !showSearch; if (!showSearch) searchQuery = "" }) {
+                            Icon(Icons.Filled.Search, contentDescription = "Search", tint = colors.textPrimary, modifier = Modifier.size(22.dp))
                         }
-                        IconButton(onClick = { showStatusPrivacy = true }) {
-                            Icon(Icons.Filled.PrivacyTip, contentDescription = "Status privacy", tint = colors.textPrimary)
-                        }
-                        IconButton(onClick = { showDirectory = true }) {
-                            Icon(Icons.Filled.Explore, contentDescription = "Find channels", tint = colors.textPrimary)
-                        }
-                        IconButton(onClick = { showCreateChannel = true }) {
-                            Icon(Icons.Filled.AddCircleOutline, contentDescription = "Create channel", tint = colors.textPrimary)
+                        Box {
+                            IconButton(onClick = { showMenu = true }) {
+                                Icon(Icons.Filled.MoreVert, contentDescription = "Menu", tint = colors.textPrimary, modifier = Modifier.size(22.dp))
+                            }
+                            DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }, containerColor = colors.popup) {
+                                DropdownMenuItem(text = { Text("Status privacy", color = colors.textPrimary) }, onClick = { showMenu = false; showStatusPrivacy = true })
+                                DropdownMenuItem(text = { Text("Saved statuses", color = colors.textPrimary) }, onClick = {
+                                    showMenu = false
+                                    savedMedia = StatusMediaManager.listSavedStatusMedia(context)
+                                    showSavedSheet = true
+                                })
+                                DropdownMenuItem(text = { Text("Find channels", color = colors.textPrimary) }, onClick = { showMenu = false; showDirectory = true })
+                                DropdownMenuItem(text = { Text("Create channel", color = colors.textPrimary) }, onClick = { showMenu = false; showCreateChannel = true })
+                            }
                         }
                     }
                 }
-            }
-
-            // Primary Create Status (9:16 Studio) + Import Media strip
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Button(
-                        onClick = onCreateStatusInStudio,
-                        colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(Icons.Filled.MovieCreation, null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Create Status", fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
-                    }
-                    OutlinedButton(
-                        onClick = { mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
-                        shape = RoundedCornerShape(14.dp),
-                    ) {
-                        Icon(Icons.Filled.AddPhotoAlternate, null, tint = colors.accent, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Import", color = colors.accent, fontSize = 13.sp)
-                    }
-                }
-            }
-
-            // Batch save action bar
-            if (showBatchSaveMode) {
-                item {
+                if (showSearch) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 6.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(colors.chipActive)
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                            .padding(horizontal = 14.dp, vertical = 4.dp)
+                            .height(38.dp)
+                            .clip(RoundedCornerShape(19.dp))
+                            .background(colors.bgSearch)
+                            .padding(horizontal = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text("${selectedBatchIds.size} selected", color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            TextButton(onClick = {
-                                selectedBatchIds.clear()
-                                selectedBatchIds.addAll(saveableStatuses.map { it.id })
-                            }) { Text("All", color = colors.accent, fontSize = 12.sp) }
-                            Button(
-                                onClick = {
-                                    val targets = saveableStatuses.filter { it.id in selectedBatchIds }
-                                    if (targets.isEmpty()) {
-                                        onShowToast("Tap status cards below to select media")
-                                    } else {
-                                        scope.launch {
-                                            val (ok, fail) = withContext(Dispatchers.IO) {
-                                                StatusMediaManager.batchSaveStatuses(context, targets, toGallery = true) { done, total ->
-                                                    batchProgress = done to total
-                                                }
-                                            }
-                                            batchProgress = null
-                                            selectedBatchIds.clear()
-                                            showBatchSaveMode = false
-                                            savedMedia = StatusMediaManager.listSavedStatusMedia(context)
-                                            onShowToast("Batch saved $ok status(es)" + if (fail > 0) " ($fail skipped)" else "")
-                                        }
-                                    }
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                            ) { Text("Save Gallery", fontSize = 12.sp) }
+                        Icon(Icons.Filled.Search, null, tint = colors.textSecondary, modifier = Modifier.size(18.dp))
+                        Box(Modifier.weight(1f)) {
+                            if (searchQuery.isEmpty()) Text("Search updates or channels", color = colors.textSecondary, fontSize = 13.5.sp)
+                            BasicTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                singleLine = true,
+                                textStyle = TextStyle(color = colors.textPrimary, fontSize = 13.5.sp),
+                                cursorBrush = SolidColor(colors.accent),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
                         }
                     }
-                    batchProgress?.let { (done, total) ->
-                        LinearProgressIndicator(
-                            progress = { done.toFloat() / total.coerceAtLeast(1).toFloat() },
-                            color = colors.accent,
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp),
+                }
+            }
+
+            // Status section header
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("Status", color = colors.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                    Icon(
+                        Icons.Filled.Lock,
+                        contentDescription = "Status privacy",
+                        tint = colors.textFaint,
+                        modifier = Modifier.size(16.dp).clickable { showStatusPrivacy = true },
+                    )
+                }
+
+                // My status / Add status compact row
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            if (ownStatuses.isNotEmpty()) openStatusGroup(ownStatuses)
+                            else onOpenAddStatusPicker()
+                        }
+                        .padding(horizontal = 16.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Box(modifier = Modifier.size(52.dp)) {
+                        WhatNextAvatar(
+                            name = state.ownProfile.name,
+                            seed = 0,
+                            size = 50.dp,
+                            photoB64 = state.ownProfile.photoB64,
+                            isOwn = true,
+                            modifier = if (ownStatuses.isNotEmpty()) {
+                                Modifier.border(2.dp, colors.accent, CircleShape).padding(2.dp)
+                            } else Modifier,
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(20.dp)
+                                .align(Alignment.BottomEnd)
+                                .clip(CircleShape)
+                                .background(colors.bgPanel)
+                                .padding(1.5.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF25D366))
+                                .clickable { onOpenAddStatusPicker() },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.Filled.Add, contentDescription = "Add status", tint = Color.White, modifier = Modifier.size(13.dp))
+                        }
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            if (ownStatuses.isEmpty()) "Add status" else "My status",
+                            color = colors.textPrimary,
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            if (ownStatuses.isEmpty()) "Tap to add status update"
+                            else "${ownStatuses.size} update(s) • ${FormatUtils.formatChatListTime(ownStatuses.last().timestamp)}",
+                            color = colors.textSecondary,
+                            fontSize = 13.sp,
                         )
                     }
                 }
             }
 
-            // My status + Recent status cards
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("Recent updates", color = colors.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                    Text("Connected WhatsApp", color = colors.textFaint, fontSize = 11.5.sp)
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    StatusCardTile(
-                        title = if (ownStatuses.isEmpty()) "Add status" else "My status (${ownStatuses.size})",
-                        status = ownStatuses.lastOrNull(),
-                        isMine = ownStatuses.isEmpty(),
-                        seen = true,
-                        selected = false,
-                        showSelection = false,
-                        countBadge = ownStatuses.size,
-                        onClick = {
-                            if (ownStatuses.isNotEmpty()) openStatusGroup(ownStatuses)
-                            else showTextComposer = true
-                        },
-                    )
-                    recentGroups.forEach { group ->
-                        val head = group.last()
-                        val isSel = head.id in selectedBatchIds
-                        StatusCardTile(
-                            title = head.authorName.substringBefore(' '),
-                            status = head,
-                            isMine = false,
-                            seen = false,
-                            selected = isSel,
-                            showSelection = showBatchSaveMode,
-                            countBadge = group.size,
-                            onClick = {
-                                if (showBatchSaveMode) {
-                                    if (isSel) selectedBatchIds.remove(head.id) else selectedBatchIds.add(head.id)
-                                } else {
-                                    openStatusGroup(group)
-                                }
-                            },
-                        )
-                    }
-                }
-                if (recentGroups.isEmpty() && viewedGroups.isEmpty()) {
+            // Recent updates (compact circular WhatsApp rows)
+            if (recentGroups.isNotEmpty()) {
+                item {
                     Text(
-                        "No WhatsApp status updates delivered to this linked session yet. Statuses appear automatically when contacts share updates visible to your account.",
+                        "Recent updates",
                         color = colors.textSecondary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                }
+                items(recentGroups, key = { "recent-${it.first().authorJid}" }) { group ->
+                    val head = group.last()
+                    val displayName = resolveAuthorName(head)
+                    StatusContactRow(
+                        name = displayName,
+                        timestampLabel = FormatUtils.formatChatListTime(head.timestamp),
+                        count = group.size,
+                        status = head,
+                        avatarPhotoB64 = authorPhotos[head.authorJid],
+                        seen = false,
+                        onClick = { openStatusGroup(group) },
+                    )
+                }
+            }
+
+            // Viewed updates
+            if (viewedGroups.isNotEmpty()) {
+                item {
+                    Text(
+                        "Viewed updates",
+                        color = colors.textSecondary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                }
+                items(viewedGroups, key = { "viewed-${it.first().authorJid}" }) { group ->
+                    val head = group.last()
+                    val displayName = resolveAuthorName(head)
+                    StatusContactRow(
+                        name = displayName,
+                        timestampLabel = FormatUtils.formatChatListTime(head.timestamp),
+                        count = group.size,
+                        status = head,
+                        avatarPhotoB64 = authorPhotos[head.authorJid],
+                        seen = true,
+                        onClick = { openStatusGroup(group) },
+                    )
+                }
+            }
+
+            if (recentGroups.isEmpty() && viewedGroups.isEmpty()) {
+                item {
+                    Text(
+                        "No recent updates yet.",
+                        color = colors.textFaint,
                         fontSize = 12.5.sp,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     )
                 }
             }
 
-            // Viewed statuses
-            if (viewedGroups.isNotEmpty()) {
-                item {
-                    Text("Viewed updates", color = colors.textSecondary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
-                }
-                items(viewedGroups, key = { "viewed-${it.first().authorJid}" }) { group ->
-                    val head = group.last()
-                    val isSel = head.id in selectedBatchIds
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                if (showBatchSaveMode) {
-                                    if (isSel) selectedBatchIds.remove(head.id) else selectedBatchIds.add(head.id)
-                                } else {
-                                    openStatusGroup(group)
-                                }
-                            }
-                            .padding(horizontal = 16.dp, vertical = 9.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        StatusThumbCircle(head, authorPhotos[head.authorJid], seen = true)
-                        Column(Modifier.weight(1f)) {
-                            Text(head.authorName, color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                            Text("${group.size} update(s) • ${FormatUtils.formatChatListTime(head.timestamp)}", color = colors.textSecondary, fontSize = 12.sp)
-                        }
-                        if (showBatchSaveMode) {
-                            Checkbox(checked = isSel, onCheckedChange = {
-                                if (isSel) selectedBatchIds.remove(head.id) else selectedBatchIds.add(head.id)
-                            })
-                        } else if (head.isPhoto || head.isVideo) {
-                            IconButton(onClick = {
-                                scope.launch {
-                                    val res = withContext(Dispatchers.IO) { StatusMediaManager.saveStatusToGallery(context, head) }
-                                    savedMedia = StatusMediaManager.listSavedStatusMedia(context)
-                                    onShowToast(res.message)
-                                }
-                            }) {
-                                Icon(Icons.Filled.Download, contentDescription = "Save", tint = colors.accent)
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Muted statuses
+            // Muted updates (collapsible)
             if (mutedStatuses.isNotEmpty()) {
                 item {
                     Row(
@@ -362,203 +339,130 @@ fun UpdatesTab(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("Muted updates (${mutedStatuses.size})", color = colors.textSecondary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Muted updates (${mutedStatuses.size})", color = colors.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                         Icon(if (showMuted) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, null, tint = colors.textSecondary)
                     }
                 }
                 if (showMuted) {
                     items(mutedStatuses, key = { "muted-${it.id}" }) { st ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth().clickable { openStatusGroup(listOf(st)) }.padding(horizontal = 16.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            StatusThumbCircle(st, authorPhotos[st.authorJid], seen = true)
-                            Column(Modifier.weight(1f)) {
-                                Text(st.authorName, color = colors.textSecondary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                                Text(FormatUtils.formatChatListTime(st.timestamp), color = colors.textFaint, fontSize = 12.sp)
-                            }
-                            IconButton(onClick = { onToggleStatusMute(st.authorJid) }) {
-                                Icon(Icons.Filled.VolumeUp, contentDescription = "Unmute", tint = colors.textSecondary)
-                            }
-                        }
+                        StatusContactRow(
+                            name = resolveAuthorName(st),
+                            timestampLabel = FormatUtils.formatChatListTime(st.timestamp),
+                            count = 1,
+                            status = st,
+                            avatarPhotoB64 = authorPhotos[st.authorJid],
+                            seen = true,
+                            muted = true,
+                            onClick = { openStatusGroup(listOf(st)) },
+                        )
                     }
                 }
             }
 
-            // Saved & User-Selected Local Status Media Manager
-            if (savedMedia.isNotEmpty()) {
-                item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("Saved & Imported Media (${savedMedia.size})", color = colors.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                        TextButton(onClick = { savedMedia = StatusMediaManager.listSavedStatusMedia(context) }) {
-                            Text("Refresh", color = colors.accent, fontSize = 12.sp)
-                        }
-                    }
-                }
-                items(savedMedia.take(8), key = { "saved-${it.file.absolutePath}" }) { item ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onOpenMediaInStudio(item.file, item.isVideo) }
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)).background(colors.bgTileAlt),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            val bmp = rememberFileBitmap(if (!item.isVideo) item.file.absolutePath else null)
-                            if (bmp != null) {
-                                Image(bmp.asImageBitmap(), null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                            } else {
-                                Icon(if (item.isVideo) Icons.Filled.Videocam else Icons.Filled.Image, null, tint = colors.accent)
-                            }
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(item.name, color = colors.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("${item.sourceKind.label} • ${FormatUtils.formatBytes(item.sizeBytes)}", color = colors.textSecondary, fontSize = 11.5.sp)
-                        }
-                        IconButton(onClick = { StatusMediaManager.shareMediaFile(context, item.file, item.mimeType) }) {
-                            Icon(Icons.Filled.Share, contentDescription = "Share", tint = colors.textSecondary, modifier = Modifier.size(18.dp))
-                        }
-                        IconButton(onClick = { renamingFile = item }) {
-                            Icon(Icons.Filled.DriveFileRenameOutline, contentDescription = "Rename", tint = colors.textSecondary, modifier = Modifier.size(18.dp))
-                        }
-                        IconButton(onClick = {
-                            if (StatusMediaManager.deleteSavedMedia(item.file)) {
-                                savedMedia = StatusMediaManager.listSavedStatusMedia(context)
-                                onShowToast("Deleted ${item.name}")
-                            }
-                        }) {
-                            Icon(Icons.Filled.DeleteOutline, contentDescription = "Delete", tint = colors.danger, modifier = Modifier.size(18.dp))
-                        }
-                    }
-                }
-            }
-
-            // Channels section (preserved intact)
+            // Channels section
             item {
+                HorizontalDivider(color = colors.border, thickness = 0.6.dp, modifier = Modifier.padding(top = 12.dp))
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 20.dp, bottom = 6.dp),
+                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 12.dp, bottom = 4.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Channels", color = colors.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Channels", color = colors.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                     TextButton(onClick = { showDirectory = true }) {
-                        Text("Explore", color = colors.accent, fontWeight = FontWeight.SemiBold)
+                        Text("Explore", color = colors.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
-                OutlinedTextField(
-                    value = channelQuery,
-                    onValueChange = { channelQuery = it },
-                    placeholder = { Text("Search your channels", color = colors.textSecondary, fontSize = 14.sp) },
-                    singleLine = true,
-                    leadingIcon = { Icon(Icons.Filled.Search, null, tint = colors.textSecondary) },
-                    shape = RoundedCornerShape(22.dp),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
-                )
             }
 
             if (filteredChannels.isEmpty()) {
                 item {
-                    EmptyPlaceholder(Icons.Filled.Campaign, "No channels found", "Follow channels from Explore or create your own.")
+                    Text(
+                        "Stay updated on topics that matter to you. Tap Explore to follow channels.",
+                        color = colors.textSecondary,
+                        fontSize = 12.5.sp,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    )
                 }
             } else {
                 items(filteredChannels, key = { it.jid }) { ch ->
                     Row(
-                        modifier = Modifier.fillMaxWidth().clickable { onOpenChannel(ch.jid) }.padding(horizontal = 16.dp, vertical = 11.dp),
+                        modifier = Modifier.fillMaxWidth().clickable { onOpenChannel(ch.jid) }.padding(horizontal = 16.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        WhatNextAvatar(ch.name, ch.name.hashCode(), size = 48.dp, isChannel = true)
+                        WhatNextAvatar(ch.name, ch.name.hashCode(), size = 46.dp, isChannel = true)
                         Column(modifier = Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                Text(ch.name, color = colors.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                                if (ch.verified) VerifiedBadge(size = 15.dp)
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(ch.name, color = colors.textPrimary, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold)
+                                if (ch.verified) VerifiedBadge(size = 14.dp)
                             }
                             Text(
                                 ch.lastPost.ifBlank { "${FormatUtils.formatFollowers(ch.followers)} followers" },
                                 color = colors.textSecondary,
-                                fontSize = 13.5.sp,
+                                fontSize = 13.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
                         if (ch.unread > 0) {
-                            Box(Modifier.size(20.dp).clip(CircleShape).background(colors.badgeBg), contentAlignment = Alignment.Center) {
-                                Text(ch.unread.toString(), color = colors.badgeText, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            Box(Modifier.size(19.dp).clip(CircleShape).background(colors.badgeBg), contentAlignment = Alignment.Center) {
+                                Text(ch.unread.toString(), color = colors.badgeText, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
                             }
                         }
-                    }
-                }
-            }
-
-            if (state.directoryChannels.isNotEmpty()) {
-                item {
-                    Text("Find channels to follow", color = colors.textSecondary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp))
-                }
-                items(state.directoryChannels.take(3), key = { "dir-${it.jid}" }) { ch ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 9.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        WhatNextAvatar(ch.name, ch.name.hashCode(), size = 44.dp, isChannel = true)
-                        Column(modifier = Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(ch.name, color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                                if (ch.verified) VerifiedBadge(size = 14.dp)
-                            }
-                            Text("${FormatUtils.formatFollowers(ch.followers)} followers", color = colors.textSecondary, fontSize = 12.5.sp)
-                        }
-                        OutlinedButton(
-                            onClick = { onFollowChannel(ch) },
-                            shape = RoundedCornerShape(18.dp),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
-                        ) { Text("Follow", color = colors.accent, fontSize = 13.sp) }
                     }
                 }
             }
         }
 
-        FloatingActionButton(
-            onClick = { showTextComposer = true },
-            containerColor = colors.accent,
-            contentColor = colors.onAccent,
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
-        ) { Icon(Icons.Filled.Edit, contentDescription = "Post text status") }
+        // Dual WhatsApp-style FABs: Pencil (Text status) + Camera (Add Status Picker & Embedded Studio)
+        Column(
+            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            SmallFloatingActionButton(
+                onClick = { showTextComposer = true },
+                containerColor = colors.bgPanelAlt,
+                contentColor = colors.textPrimary,
+                shape = RoundedCornerShape(14.dp),
+            ) {
+                Icon(Icons.Filled.Edit, contentDescription = "Text status", modifier = Modifier.size(20.dp))
+            }
+            FloatingActionButton(
+                onClick = onOpenAddStatusPicker,
+                containerColor = colors.accent,
+                contentColor = colors.onAccent,
+                shape = RoundedCornerShape(16.dp),
+            ) {
+                Icon(Icons.Filled.CameraAlt, contentDescription = "Add status")
+            }
+        }
     }
 
-    // Full-screen multi-item grouped status viewer
+    // Full-screen status viewer overlay
     activeViewerItems?.let { list ->
         StatusViewerOverlay(
             items = list,
             initialIndex = viewerStartIdx,
+            chats = state.chats,
+            nameFormat = nameFormat,
             authorPhotoByJid = authorPhotos,
             onDismiss = { viewerItems = null },
             onMarkSeen = onMarkStatusSeen,
             onRequestFullMedia = onRequestStatusMedia,
+            onCancelMediaFetch = onCancelStatusMedia,
             onHeart = onToggleStatusHeart,
             onReply = { jid, text -> onReplyStatus(jid, text); viewerItems = null },
             onToggleMuteAuthor = { jid -> onToggleStatusMute(jid); viewerItems = null },
             onSaveGallery = { st ->
                 scope.launch {
                     val res = withContext(Dispatchers.IO) { StatusMediaManager.saveStatusToGallery(context, st) }
-                    savedMedia = StatusMediaManager.listSavedStatusMedia(context)
                     onShowToast(res.message)
                 }
             },
             onSaveAppFolder = { st ->
                 scope.launch {
                     val res = withContext(Dispatchers.IO) { StatusMediaManager.saveStatusToAppFolder(context, st) }
-                    savedMedia = StatusMediaManager.listSavedStatusMedia(context)
                     onShowToast(res.message)
                 }
             },
@@ -610,24 +514,70 @@ fun UpdatesTab(
         )
     }
 
+    if (showSavedSheet) {
+        AlertDialog(
+            onDismissRequest = { showSavedSheet = false },
+            containerColor = colors.popup,
+            title = { Text("Saved statuses (${savedMedia.size})", color = colors.textPrimary) },
+            text = {
+                if (savedMedia.isEmpty()) {
+                    Text("Saved and imported status media appears here.", color = colors.textSecondary, fontSize = 13.sp)
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 360.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(savedMedia, key = { it.file.absolutePath }) { item ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        showSavedSheet = false
+                                        onOpenMediaInStudio(item.file, item.isVideo)
+                                    }
+                                    .padding(vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(if (item.isVideo) Icons.Filled.Videocam else Icons.Filled.Image, null, tint = colors.accent)
+                                Column(Modifier.weight(1f)) {
+                                    Text(item.name, color = colors.textPrimary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(FormatUtils.formatBytes(item.sizeBytes), color = colors.textSecondary, fontSize = 11.sp)
+                                }
+                                IconButton(onClick = { StatusMediaManager.shareMediaFile(context, item.file, item.mimeType) }) {
+                                    Icon(Icons.Filled.Share, null, tint = colors.textSecondary, modifier = Modifier.size(18.dp))
+                                }
+                                IconButton(onClick = { renamingFile = item }) {
+                                    Icon(Icons.Filled.DriveFileRenameOutline, null, tint = colors.textSecondary, modifier = Modifier.size(18.dp))
+                                }
+                                IconButton(onClick = {
+                                    if (StatusMediaManager.deleteSavedMedia(item.file)) {
+                                        savedMedia = StatusMediaManager.listSavedStatusMedia(context)
+                                        onShowToast("Deleted ${item.name}")
+                                    }
+                                }) {
+                                    Icon(Icons.Filled.DeleteOutline, null, tint = colors.danger, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showSavedSheet = false }) { Text("Close", color = colors.accent) } },
+        )
+    }
+
     renamingFile?.let { item ->
         var newName by remember(item.file.absolutePath) { mutableStateOf(item.file.nameWithoutExtension) }
         AlertDialog(
             onDismissRequest = { renamingFile = null },
             containerColor = colors.popup,
             title = { Text("Rename media", color = colors.textPrimary) },
-            text = {
-                OutlinedTextField(newName, { newName = it }, label = { Text("File name") }, singleLine = true)
-            },
+            text = { OutlinedTextField(newName, { newName = it }, label = { Text("File name") }, singleLine = true) },
             confirmButton = {
                 TextButton(onClick = {
                     val res = StatusMediaManager.renameSavedMedia(item.file, newName)
                     res.onSuccess {
                         savedMedia = StatusMediaManager.listSavedStatusMedia(context)
                         onShowToast("Renamed to ${it.name}")
-                    }.onFailure {
-                        onShowToast(it.message ?: "Rename failed")
-                    }
+                    }.onFailure { onShowToast(it.message ?: "Rename failed") }
                     renamingFile = null
                 }) { Text("Rename", color = colors.accent) }
             },
@@ -675,11 +625,6 @@ fun UpdatesTab(
             when (dirCategory) {
                 "Popular" -> searched.sortedByDescending { it.followers }
                 "New" -> searched.reversed()
-                "Tech", "News", "Sports" -> {
-                    val kw = dirCategory.lowercase()
-                    searched.filter { it.name.lowercase().contains(kw) || it.description.lowercase().contains(kw) }
-                        .ifEmpty { searched }
-                }
                 else -> searched
             }
         }
@@ -698,13 +643,8 @@ fun UpdatesTab(
                         shape = RoundedCornerShape(18.dp),
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        categories.forEach { cat ->
-                            WhatNextChip(label = cat, selected = dirCategory == cat, onClick = { dirCategory = cat })
-                        }
+                    Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        categories.forEach { cat -> WhatNextChip(label = cat, selected = dirCategory == cat, onClick = { dirCategory = cat }) }
                     }
                     LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
                         items(filteredDir) { ch ->
@@ -751,146 +691,92 @@ fun UpdatesTab(
 }
 
 @Composable
-private fun StatusCardTile(
-    title: String,
-    status: StatusPost?,
-    isMine: Boolean,
+private fun StatusContactRow(
+    name: String,
+    timestampLabel: String,
+    count: Int,
+    status: StatusPost,
+    avatarPhotoB64: String?,
     seen: Boolean,
-    selected: Boolean,
-    showSelection: Boolean,
-    countBadge: Int,
+    muted: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = LocalWhatNextColors.current
-    val bmp = rememberFileBitmap(if (status?.isVideo == false) status.localPath else null)
-        ?: rememberAssetBitmap(status?.assetName)
-        ?: rememberBase64Bitmap(status?.thumbnailB64)
-    val bgColor = status?.backgroundArgb?.let { Color(it.toInt()) } ?: colors.bgTileAlt
-
-    Box(
-        modifier = Modifier
-            .width(106.dp)
-            .height(158.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(bgColor)
-            .border(
-                width = if (selected) 3.dp else if (isMine || seen) 1.dp else 2.dp,
-                color = if (selected) colors.accent else if (isMine || seen) colors.border else colors.accent,
-                shape = RoundedCornerShape(16.dp),
-            )
-            .clickable(onClick = onClick),
-    ) {
-        if (bmp != null) {
-            Image(bmp.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.25f)))
-        } else if (!status?.body.isNullOrBlank()) {
-            Text(
-                status!!.body,
-                color = Color.White,
-                fontSize = 11.sp,
-                textAlign = TextAlign.Center,
-                maxLines = 4,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.align(Alignment.Center).padding(8.dp),
-            )
-        }
-        if (status?.isVideo == true) {
-            Box(
-                modifier = Modifier.align(Alignment.Center).size(32.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.55f)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(Icons.Filled.PlayArrow, null, tint = Color.White, modifier = Modifier.size(20.dp))
-            }
-        }
-        if (isMine) {
-            Box(Modifier.padding(8.dp).size(32.dp).clip(CircleShape).background(colors.accent).align(Alignment.TopStart), contentAlignment = Alignment.Center) {
-                Icon(Icons.Filled.Add, contentDescription = null, tint = colors.onAccent, modifier = Modifier.size(18.dp))
-            }
-        } else if (showSelection) {
-            Box(
-                Modifier.padding(8.dp).size(22.dp).clip(CircleShape)
-                    .background(if (selected) colors.accent else Color.Black.copy(alpha = 0.5f))
-                    .align(Alignment.TopEnd),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (selected) Icon(Icons.Filled.Check, null, tint = Color.Black, modifier = Modifier.size(14.dp))
-            }
-        } else if (countBadge > 1) {
-            Box(
-                Modifier.padding(8.dp).clip(RoundedCornerShape(10.dp)).background(Color.Black.copy(alpha = 0.55f)).padding(horizontal = 6.dp, vertical = 2.dp).align(Alignment.TopEnd),
-            ) {
-                Text("$countBadge", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-            }
-        }
-        Text(
-            title,
-            color = Color.White,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.align(Alignment.BottomStart).padding(8.dp),
-        )
-    }
-}
-
-@Composable
-private fun StatusThumbCircle(status: StatusPost, avatarB64: String?, seen: Boolean) {
-    val colors = LocalWhatNextColors.current
     val bmp = rememberFileBitmap(if (!status.isVideo) status.localPath else null)
+        ?: rememberAssetBitmap(status.assetName)
         ?: rememberBase64Bitmap(status.thumbnailB64)
-        ?: rememberBase64Bitmap(avatarB64)
-    Box(
+        ?: rememberBase64Bitmap(avatarPhotoB64)
+    val ringColor = if (seen || muted) colors.textFaint.copy(alpha = 0.45f) else Color(0xFF25D366)
+
+    Row(
         modifier = Modifier
-            .size(48.dp)
-            .clip(CircleShape)
-            .border(2.dp, if (seen) colors.textFaint else colors.accent, CircleShape)
-            .padding(3.dp)
-            .clip(CircleShape)
-            .background(status.backgroundArgb?.let { Color(it.toInt()) } ?: colors.bgTileAlt),
-        contentAlignment = Alignment.Center,
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        if (bmp != null) {
-            Image(bmp.asImageBitmap(), null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-        } else {
-            Text(status.authorName.take(1).uppercase(), color = Color.White, fontWeight = FontWeight.Bold)
+        Box(
+            modifier = Modifier
+                .size(52.dp)
+                .border(2.2.dp, ringColor, CircleShape)
+                .padding(3.dp)
+                .clip(CircleShape)
+                .background(status.backgroundArgb?.let { Color(it.toInt()) } ?: colors.bgTileAlt),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (bmp != null) {
+                Image(bmp.asImageBitmap(), contentDescription = name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            } else if (!status.body.isNullOrBlank()) {
+                Text(status.body.take(10), color = Color.White, fontSize = 8.sp, maxLines = 2, textAlign = TextAlign.Center)
+            } else {
+                WhatNextAvatar(name, status.authorJid.hashCode(), size = 44.dp)
+            }
+        }
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                name,
+                color = if (muted) colors.textSecondary else colors.textPrimary,
+                fontSize = 15.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val meta = if (count > 1) "$timestampLabel • $count updates" else timestampLabel
+            Text(meta, color = colors.textSecondary, fontSize = 13.sp)
         }
     }
 }
 
 @Composable
-private fun TextStatusComposerDialog(onDismiss: () -> Unit, onPost: (String, Long, Int) -> Unit) {
+fun TextStatusComposerDialog(onDismiss: () -> Unit, onPost: (String, Long, Int) -> Unit) {
     var text by remember { mutableStateOf("") }
     var bgIdx by remember { mutableIntStateOf(2) }
     var fontIdx by remember { mutableIntStateOf(0) }
     val bg = Color(WhatNextColors.STATUS_BACKGROUNDS[bgIdx].toInt())
-    val fontFam = when (fontIdx % 3) {
-        1 -> FontFamily.Serif
-        2 -> FontFamily.Monospace
-        else -> FontFamily.SansSerif
-    }
+    val fontFam = when (fontIdx % 3) { 1 -> FontFamily.Serif; 2 -> FontFamily.Monospace; else -> FontFamily.SansSerif }
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Box(modifier = Modifier.fillMaxSize().background(bg).systemBarsPadding()) {
-            Row(modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+            Row(modifier = Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                 IconButton(onClick = onDismiss) { Icon(Icons.Filled.Close, null, tint = Color.White) }
                 Row {
-                    IconButton(onClick = { fontIdx++ }) { Text("Aa", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold) }
+                    IconButton(onClick = { fontIdx = (fontIdx + 1) % 3 }) { Text("T", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold, fontFamily = fontFam) }
                     IconButton(onClick = { bgIdx = (bgIdx + 1) % WhatNextColors.STATUS_BACKGROUNDS.size }) { Icon(Icons.Filled.Palette, null, tint = Color.White) }
                 }
             }
-            Box(modifier = Modifier.align(Alignment.Center).padding(32.dp), contentAlignment = Alignment.Center) {
+            Box(modifier = Modifier.align(Alignment.Center).fillMaxWidth().padding(horizontal = 32.dp), contentAlignment = Alignment.Center) {
                 if (text.isEmpty()) Text("Type a status", color = Color.White.copy(alpha = 0.55f), fontSize = 28.sp, fontFamily = fontFam)
                 BasicTextField(
                     value = text,
                     onValueChange = { text = it },
-                    textStyle = TextStyle(color = Color.White, fontSize = 28.sp, fontFamily = fontFam, textAlign = TextAlign.Center, fontStyle = if (fontIdx % 2 == 1) FontStyle.Italic else FontStyle.Normal),
+                    textStyle = TextStyle(color = Color.White, fontSize = 28.sp, fontFamily = fontFam, fontStyle = if (fontIdx % 2 == 1) FontStyle.Italic else FontStyle.Normal, textAlign = TextAlign.Center),
                     cursorBrush = SolidColor(Color.White),
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
             FloatingActionButton(
-                onClick = { onPost(text, WhatNextColors.STATUS_BACKGROUNDS[bgIdx], fontIdx) },
+                onClick = { if (text.isNotBlank()) onPost(text, WhatNextColors.STATUS_BACKGROUNDS[bgIdx], fontIdx) },
                 containerColor = Color(0xFF25D366),
                 contentColor = Color.Black,
                 modifier = Modifier.align(Alignment.BottomEnd).padding(20.dp),

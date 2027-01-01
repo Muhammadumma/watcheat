@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.whatnext.android.contacts.ContactNameResolver
 import com.whatnext.android.model.*
 import com.whatnext.android.ui.components.EmptyPlaceholder
 import com.whatnext.android.ui.components.WhatNextAvatar
@@ -83,14 +84,16 @@ fun CallsTab(
         } else {
             LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 100.dp)) {
                 items(displayedCalls, key = { it.id }) { call ->
+                    val resolvedName = ContactNameResolver.resolveForJid(state.chats, call.chatJid, state.settings.contactNameFormat, call.displayName)
+                    val photo = state.chats.firstOrNull { it.jid == call.chatJid }?.photoB64
                     Row(
-                        modifier = Modifier.fillMaxWidth().clickable { selectedCallPeer = call }.padding(horizontal = 16.dp, vertical = 11.dp),
+                        modifier = Modifier.fillMaxWidth().clickable { selectedCallPeer = call }.padding(horizontal = 16.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        WhatNextAvatar(call.displayName, call.chatJid.hashCode(), size = 46.dp)
+                        WhatNextAvatar(resolvedName, call.chatJid.hashCode(), size = 46.dp, photoB64 = photo)
                         Column(Modifier.weight(1f)) {
-                            Text(call.displayName, color = if (call.missed) colors.danger else colors.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                            Text(resolvedName, color = if (call.missed) colors.danger else colors.textPrimary, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold)
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                                 Icon(
                                     if (call.outgoing) Icons.AutoMirrored.Filled.CallMade else Icons.AutoMirrored.Filled.CallReceived,
@@ -99,10 +102,10 @@ fun CallsTab(
                                     modifier = Modifier.size(15.dp),
                                 )
                                 val dur = if (call.durationSecs > 0) " • ${FormatUtils.formatDuration(call.durationSecs)}" else ""
-                                Text("${FormatUtils.formatChatListTime(call.startedAt)}$dur", color = colors.textSecondary, fontSize = 13.sp)
+                                Text("${FormatUtils.formatChatListTime(call.startedAt)}$dur", color = colors.textSecondary, fontSize = 12.5.sp)
                             }
                         }
-                        IconButton(onClick = { onStartCall(call.chatJid, call.displayName, call.video) }) {
+                        IconButton(onClick = { onStartCall(call.chatJid, resolvedName, call.video) }) {
                             Icon(if (call.video) Icons.Filled.Videocam else Icons.Filled.Call, null, tint = colors.accent)
                         }
                     }

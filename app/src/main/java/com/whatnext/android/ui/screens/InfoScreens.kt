@@ -1,5 +1,6 @@
 package com.whatnext.android.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -37,6 +38,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.whatnext.android.contacts.ContactNameResolver
 import com.whatnext.android.model.*
 import com.whatnext.android.ui.components.*
 import com.whatnext.android.ui.theme.LocalWhatNextColors
@@ -60,6 +62,8 @@ fun ChatInfoScreen(
     onToggleLock: () -> Unit,
     onToggleFavorite: () -> Unit,
     onSetDisappearing: (Int) -> Unit,
+    onSetCustomDisplayName: (String?) -> Unit = {},
+    onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit = {},
     onUpdateGroupPermissions: (GroupPermissions) -> Unit,
     onAddParticipants: (List<String>) -> Unit,
     onReviewJoinRequest: (String, Boolean) -> Unit,
@@ -77,6 +81,18 @@ fun ChatInfoScreen(
     var subpage by remember { mutableStateOf(InfoSubpage.ROOT) }
     var mediaTab by remember { mutableIntStateOf(0) } // 0=Media, 1=Docs, 2=Links
     var selectedProduct by remember { mutableStateOf<BusinessProduct?>(null) }
+    var showEditDisplayName by remember { mutableStateOf(false) }
+
+    val resolvedDisplay = remember(chat, state.settings.contactNameFormat) {
+        if (chat.kind == ChatKind.DM && !chat.metaAi) ContactNameResolver.resolve(chat, state.settings.contactNameFormat)
+        else ContactNameResolver.ResolvedDisplayName(chat.title, null, "")
+    }
+
+    BackHandler {
+        if (showEditDisplayName) showEditDisplayName = false
+        else if (subpage != InfoSubpage.ROOT) subpage = InfoSubpage.ROOT
+        else onBack()
+    }
 
     val messages = state.messagesByChat[chat.jid].orEmpty()
     val mediaMsgs = messages.filter { it.content is MessageContent.Media && (it.content.mediaKind == MediaKind.PHOTO || it.content.mediaKind == MediaKind.VIDEO) }
@@ -140,8 +156,11 @@ fun ChatInfoScreen(
                             )
                             Spacer(Modifier.height(14.dp))
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(chat.title, color = colors.textPrimary, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+                                Text(resolvedDisplay.primary, color = colors.textPrimary, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
                                 if (chat.verified) VerifiedBadge(size = 18.dp, isMetaAi = chat.metaAi)
+                            }
+                            resolvedDisplay.secondary?.let { sec ->
+                                Text(sec, color = colors.textSecondary, fontSize = 13.5.sp)
                             }
                             chat.username?.let { Text("@$it", color = colors.accent, fontSize = 14.sp) }
                             val subtitle = when {
@@ -197,6 +216,13 @@ fun ChatInfoScreen(
                     }
 
                     item {
+                        if (chat.kind == ChatKind.DM && !chat.metaAi) {
+                            InfoRow(
+                                Icons.Filled.DriveFileRenameOutline,
+                                "Display name",
+                                "${resolvedDisplay.primary} • ${resolvedDisplay.sourceLabel}",
+                            ) { showEditDisplayName = true }
+                        }
                         InfoRow(Icons.Filled.PermMedia, "Media, links, and docs", "${mediaMsgs.size + docMsgs.size + linkMsgs.size}") { subpage = InfoSubpage.MEDIA }
                         InfoRow(Icons.Filled.Star, "Starred messages", "${starredMsgs.size}") { subpage = InfoSubpage.STARRED }
                         InfoRow(Icons.Filled.Notifications, "Notifications", if (chat.muted) "Muted" else "On") { subpage = InfoSubpage.NOTIFICATIONS }
@@ -515,6 +541,67 @@ fun ChatInfoScreen(
             title = { Text(p.name, color = colors.textPrimary) },
             text = { Text(p.description, color = colors.textSecondary) },
             confirmButton = { TextButton(onClick = { selectedProduct = null }) { Text("Close", color = colors.accent) } },
+        )
+    }
+
+    if (showEditDisplayName) {
+        var customNameInput by remember(chat.customDisplayName) { mutableStateOf(chat.customDisplayName.orEmpty()) }
+        AlertDialog(
+            onDismissRequest = { showEditDisplayName = false },
+            containerColor = colors.popup,
+            title = { Text("Display name", color = colors.textPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = customNameInput,
+                        onValueChange = { customNameInput = it },
+                        label = { Text("Custom name in P Life") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    val savedSrc = chat.savedContactName ?: chat.deviceContactName
+                    if (!savedSrc.isNullOrBlank()) {
+                        Text("Saved contact: $savedSrc", color = colors.textSecondary, fontSize = 12.sp)
+                    }
+                    if (!chat.pushName.isNullOrBlank()) {
+                        Text("WhatsApp profile: ~${chat.pushName}", color = colors.textSecondary, fontSize = 12.sp)
+                    }
+                    Text("Phone: ${ContactNameResolver.formatPhone(chat)}", color = colors.textSecondary, fontSize = 12.sp)
+                    HorizontalDivider(color = colors.border)
+                    Text("Global naming preference", color = colors.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    ContactNameFormat.entries.forEach { fmt ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                onUpdateSettings { it.copy(contactNameFormat = fmt) }
+                            }.padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            RadioButton(selected = state.settings.contactNameFormat == fmt, onClick = {
+                                onUpdateSettings { it.copy(contactNameFormat = fmt) }
+                            })
+                            Text(fmt.label, color = colors.textPrimary, fontSize = 13.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onSetCustomDisplayName(customNameInput.trim().ifBlank { null })
+                    showEditDisplayName = false
+                }) { Text("Save", color = colors.accent) }
+            },
+            dismissButton = {
+                Row {
+                    if (!chat.customDisplayName.isNullOrBlank()) {
+                        TextButton(onClick = {
+                            onSetCustomDisplayName(null)
+                            showEditDisplayName = false
+                        }) { Text("Reset", color = colors.danger) }
+                    }
+                    TextButton(onClick = { showEditDisplayName = false }) { Text("Cancel") }
+                }
+            },
         )
     }
 }

@@ -1,5 +1,9 @@
 package com.whatnext.android.ui.screens
 
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings as AndroidSettings
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -30,8 +34,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.whatnext.android.R
 import com.whatnext.android.bridge.NativeBridge
+import com.whatnext.android.data.MediaPersistenceManager
 import com.whatnext.android.i18n.AppLocale
 import com.whatnext.android.model.*
+import com.whatnext.android.notifications.PLifeNotificationManager
 import com.whatnext.android.ui.components.*
 import com.whatnext.android.ui.theme.*
 import com.whatnext.android.util.FormatUtils
@@ -51,6 +57,9 @@ fun SettingsScreen(
     cacheBytes: Long,
     onBack: () -> Unit,
     onOpenBusinessTools: () -> Unit,
+    onOpenMediaTools: () -> Unit = {},
+    onOpenPrivacyDashboard: () -> Unit = {},
+    onSyncDeviceContacts: () -> Unit = {},
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
     onUpdateProfile: (String, String) -> Unit,
     onToggleBlock: (String) -> Unit,
@@ -66,6 +75,7 @@ fun SettingsScreen(
 ) {
     val colors = LocalWhatNextColors.current
     val clipboard = LocalClipboardManager.current
+    val context = androidx.compose.ui.platform.LocalContext.current
     var page by remember { mutableStateOf(SettingsSubpage.ROOT) }
     var searchMode by remember { mutableStateOf(false) }
     var settingsQuery by remember { mutableStateOf("") }
@@ -104,6 +114,11 @@ fun SettingsScreen(
             SettingsSubpage.MY_QR -> SettingsSubpage.PROFILE
             else -> SettingsSubpage.ROOT
         }
+    }
+
+    BackHandler {
+        if (showPinSetup != null) showPinSetup = null
+        else stepBack()
     }
 
     val headerTitle = when (page) {
@@ -151,7 +166,11 @@ fun SettingsScreen(
             SettingsSubpage.ROOT -> {
                 val rootRows = listOf(
                     Triple(Icons.Filled.Key, "Account", "Security notifications, two-step, passkeys") to { page = SettingsSubpage.ACCOUNT },
-                    Triple(Icons.Filled.Lock, "Privacy", "Blocked contacts, disappearing timer, chat lock") to { page = SettingsSubpage.PRIVACY },
+                    Triple(Icons.Filled.Lock, "Privacy", "Presence dashboard, blocked, disappearing, chat lock") to onOpenPrivacyDashboard,
+                    Triple(Icons.Filled.Contacts, "Sync phone contacts", "Match saved Android contact names locally") to {
+                        onSyncDeviceContacts()
+                        onShowToast("Syncing local contacts…")
+                    },
                     Triple(Icons.Filled.Storefront, "Business tools", "Profile, catalog, orders, labels, quick replies") to onOpenBusinessTools,
                     Triple(Icons.Filled.Chat, "Chats", "Theme (${state.settings.themeMode.label}), wallpaper, font size") to { page = SettingsSubpage.CHATS },
                     Triple(Icons.Filled.Notifications, "Notifications", "Messages, groups & call tones") to { page = SettingsSubpage.NOTIFICATIONS },
@@ -470,13 +489,49 @@ fun SettingsScreen(
             }
 
             SettingsSubpage.NOTIFICATIONS -> {
-                Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    SettingsSwitchRow("Conversation tones", "Play sounds for incoming and outgoing messages", state.settings.notificationSound) { v -> onUpdateSettings { it.copy(notificationSound = v) } }
-                    SettingsSwitchRow("Message preview", "Show sender and text in banners", state.settings.messagePreview) { v -> onUpdateSettings { it.copy(messagePreview = v) } }
-                    HorizontalDivider(color = colors.border, modifier = Modifier.padding(vertical = 8.dp))
-                    SettingsMenuRow(Icons.Filled.Chat, "Messages", state.settings.msgNotif.tone) { activeNotifCat = "Messages"; page = SettingsSubpage.NOTIFICATION_CAT }
-                    SettingsMenuRow(Icons.Filled.Groups, "Groups", state.settings.groupNotif.tone) { activeNotifCat = "Groups"; page = SettingsSubpage.NOTIFICATION_CAT }
-                    SettingsMenuRow(Icons.Filled.Call, "Calls", state.settings.callNotif.tone) { activeNotifCat = "Calls"; page = SettingsSubpage.NOTIFICATION_CAT }
+                val hasPerm = PLifeNotificationManager.hasNotificationPermission(context)
+                LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!hasPerm) {
+                        item {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(colors.warning.copy(alpha = 0.16f)).padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text("Notifications are disabled in Android settings", color = colors.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                                Text("Enable permission to receive message, status, media, and export alerts.", color = colors.textSecondary, fontSize = 12.sp)
+                                TextButton(onClick = {
+                                    runCatching {
+                                        val i = Intent(AndroidSettings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                            .putExtra(AndroidSettings.EXTRA_APP_PACKAGE, context.packageName)
+                                        context.startActivity(i)
+                                    }
+                                }) { Text("Open Android notification settings", color = colors.accent) }
+                            }
+                        }
+                    }
+                    item {
+                        SettingsSwitchRow("All notifications", "Master switch for P Life alerts", state.settings.notificationsEnabled) { v -> onUpdateSettings { it.copy(notificationsEnabled = v) } }
+                        SettingsSwitchRow("Conversation tones", "Play sounds for incoming messages", state.settings.notificationSound) { v -> onUpdateSettings { it.copy(notificationSound = v) } }
+                        SettingsSwitchRow("Message preview", "Show sender and text in banners", state.settings.messagePreview) { v -> onUpdateSettings { it.copy(messagePreview = v) } }
+                        HorizontalDivider(color = colors.border, modifier = Modifier.padding(vertical = 8.dp))
+                        Text("Channels", color = colors.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        SettingsSwitchRow("Messages", "Direct chats and group messages", state.settings.notifMessages) { v -> onUpdateSettings { it.copy(notifMessages = v) } }
+                        SettingsSwitchRow("Media", "Downloads completed and failed", state.settings.notifMedia) { v -> onUpdateSettings { it.copy(notifMedia = v) } }
+                        SettingsSwitchRow("Status updates", "Status saving, uploads, and errors", state.settings.notifStatus) { v -> onUpdateSettings { it.copy(notifStatus = v) } }
+                        SettingsSwitchRow("Studio exports", "Video and photo export completion", state.settings.notifExports) { v -> onUpdateSettings { it.copy(notifExports = v) } }
+                        SettingsSwitchRow("Application", "Connection status, storage, and recovery", state.settings.notifApp) { v -> onUpdateSettings { it.copy(notifApp = v) } }
+                        HorizontalDivider(color = colors.border, modifier = Modifier.padding(vertical = 8.dp))
+                        SettingsMenuRow(Icons.Filled.Chat, "Message tones", state.settings.msgNotif.tone) { activeNotifCat = "Messages"; page = SettingsSubpage.NOTIFICATION_CAT }
+                        SettingsMenuRow(Icons.Filled.Groups, "Group tones", state.settings.groupNotif.tone) { activeNotifCat = "Groups"; page = SettingsSubpage.NOTIFICATION_CAT }
+                        SettingsMenuRow(Icons.Filled.Call, "Call tones", state.settings.callNotif.tone) { activeNotifCat = "Calls"; page = SettingsSubpage.NOTIFICATION_CAT }
+                        SettingsMenuRow(Icons.Filled.OpenInNew, "System channel settings", "Configure sound & lock-screen behavior") {
+                            runCatching {
+                                val i = Intent(AndroidSettings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                    .putExtra(AndroidSettings.EXTRA_APP_PACKAGE, context.packageName)
+                                context.startActivity(i)
+                            }
+                        }
+                    }
                 }
             }
 
@@ -540,12 +595,20 @@ fun SettingsScreen(
             }
 
             SettingsSubpage.STORAGE -> {
+                val dupCount = remember { MediaPersistenceManager.findDuplicateCount(context) }
                 Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     SettingsMenuRow(Icons.Filled.Folder, "Manage storage", FormatUtils.formatBytes(storageBreakdown.values.sum())) { page = SettingsSubpage.MANAGE_STORAGE }
+                    SettingsMenuRow(Icons.Filled.Build, "Media tools & duplicate finder", if (dupCount > 0) "$dupCount duplicate(s) detected" else "Audio extract, compressor, metadata") { onOpenMediaTools() }
+                    SettingsSwitchRow("Auto-save received media locally", "Persist accessible media offline automatically", state.settings.autoDownloadMedia) { v -> onUpdateSettings { it.copy(autoDownloadMedia = v) } }
                     SettingsSwitchRow("Send HD media by default", "Original resolution uploads", state.settings.hdMediaDefault) { v -> onUpdateSettings { it.copy(hdMediaDefault = v) } }
-                    Button(onClick = onClearCache, colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent), shape = RoundedCornerShape(22.dp)) {
-                        Text("Clear cache (${FormatUtils.formatBytes(cacheBytes)})")
+                    Button(onClick = {
+                        val freed = MediaPersistenceManager.clearTempCacheOnly(context)
+                        onClearCache()
+                        onShowToast("Cleared ${FormatUtils.formatBytes(freed)} of temp cache (saved media untouched)")
+                    }, colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent), shape = RoundedCornerShape(22.dp)) {
+                        Text("Clear temp cache (${FormatUtils.formatBytes(cacheBytes)})")
                     }
+                    Text("Saved offline messages, photos, videos, voice notes, documents, and statuses are never deleted by cache cleanup.", color = colors.textFaint, fontSize = 11.5.sp)
                 }
             }
 

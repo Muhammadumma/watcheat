@@ -4,6 +4,7 @@ import android.net.Uri
 import android.view.MotionEvent
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
@@ -51,6 +52,10 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.whatnext.android.contacts.ContactNameResolver
+import com.whatnext.android.model.Chat
+import com.whatnext.android.model.ContactNameFormat
+import com.whatnext.android.model.MediaDownloadState
 import com.whatnext.android.model.StatusPost
 import com.whatnext.android.ui.components.WhatNextAvatar
 import com.whatnext.android.ui.components.rememberAssetBitmap
@@ -72,10 +77,13 @@ import java.io.File
 fun StatusViewerOverlay(
     items: List<StatusPost>,
     initialIndex: Int,
+    chats: List<Chat> = emptyList(),
+    nameFormat: ContactNameFormat = ContactNameFormat.SAVED_NAME,
     authorPhotoByJid: Map<String, String?> = emptyMap(),
     onDismiss: () -> Unit,
     onMarkSeen: (String) -> Unit,
     onRequestFullMedia: (StatusPost) -> Unit,
+    onCancelMediaFetch: (String) -> Unit = {},
     onHeart: (String) -> Unit,
     onReply: (String, String) -> Unit,
     onToggleMuteAuthor: (String) -> Unit,
@@ -101,14 +109,26 @@ fun StatusViewerOverlay(
     }
 
     val hasLocalVideo = status.isVideo && !status.localPath.isNullOrBlank() && File(status.localPath).exists()
+    val displayAuthor = remember(status.authorJid, status.authorName, chats, nameFormat) {
+        if (status.fromMe) "My status"
+        else ContactNameResolver.resolveForJid(chats, status.authorJid, nameFormat, status.authorName)
+    }
 
-    // Mark seen & fetch full media when entering a status item
+    BackHandler {
+        onCancelMediaFetch(status.id)
+        onDismiss()
+    }
+
+    // Mark seen & fetch full media when entering a status item; cancel abandoned request on leave/switch
     LaunchedEffect(status.id) {
         progress = 0f
         onMarkSeen(status.id)
         if ((status.isPhoto || status.isVideo) && (status.localPath.isNullOrBlank() || !File(status.localPath).exists())) {
             onRequestFullMedia(status)
         }
+    }
+    DisposableEffect(status.id) {
+        onDispose { onCancelMediaFetch(status.id) }
     }
 
     // Real ExoPlayer for video statuses
@@ -243,24 +263,55 @@ fun StatusViewerOverlay(
                         }
                     }
 
-                    if (item.mediaLoading) {
+                    // Never block an already-visible thumbnail/preview with a centered modal spinner!
+                    if (item.mediaLoading && bmp == null && !itemLocalVideo) {
                         Box(
                             modifier = Modifier
                                 .align(Alignment.Center)
                                 .clip(RoundedCornerShape(16.dp))
-                                .background(Color.Black.copy(alpha = 0.6f))
-                                .padding(horizontal = 18.dp, vertical = 12.dp),
+                                .background(Color.Black.copy(alpha = 0.65f))
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                                Text("Loading full quality…", color = Color.White, fontSize = 13.sp)
+                                CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                                Text(if (item.isVideo) "Downloading video…" else "Downloading photo…", color = Color.White, fontSize = 13.sp)
+                                Text(
+                                    "Cancel",
+                                    color = Color(0xFF25D366),
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.clickable { onCancelMediaFetch(item.id) },
+                                )
                             }
                         }
                     }
 
-                    if (item.isVideo && !itemLocalVideo && !item.mediaLoading) {
+                    // Non-blocking top-right pill when upgrading an already visible preview to HD
+                    if (item.mediaLoading && bmp != null && !itemLocalVideo) {
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 74.dp, end = 12.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color.Black.copy(alpha = 0.6f))
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            CircularProgressIndicator(color = Color.White, strokeWidth = 1.5.dp, modifier = Modifier.size(12.dp))
+                            Text("HD…", color = Color.White, fontSize = 11.sp)
+                            Icon(
+                                Icons.Filled.Close,
+                                contentDescription = "Cancel HD",
+                                tint = Color.White.copy(alpha = 0.85f),
+                                modifier = Modifier.size(14.dp).clickable { onCancelMediaFetch(item.id) },
+                            )
+                        }
+                    }
+
+                    if ((item.isVideo && !itemLocalVideo && !item.mediaLoading) || (item.mediaState == MediaDownloadState.FAILED && !item.mediaLoading)) {
                         Surface(
-                            color = Color.Black.copy(alpha = 0.65f),
+                            color = Color.Black.copy(alpha = 0.68f),
                             shape = RoundedCornerShape(18.dp),
                             modifier = Modifier.align(Alignment.Center).clickable { onRequestFullMedia(item) },
                         ) {
@@ -269,8 +320,14 @@ fun StatusViewerOverlay(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Icon(Icons.Filled.PlayArrow, null, tint = Color.White)
-                                Text("Load full video", color = Color.White, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                                Icon(if (item.mediaState == MediaDownloadState.FAILED) Icons.Filled.Refresh else Icons.Filled.PlayArrow, null, tint = Color.White)
+                                Text(
+                                    item.mediaError?.takeIf { item.mediaState == MediaDownloadState.FAILED }
+                                        ?: if (item.isVideo) "Tap to load video" else "Retry full quality",
+                                    color = Color.White,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
                             }
                         }
                     }
@@ -348,14 +405,14 @@ fun StatusViewerOverlay(
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White)
                         }
                         WhatNextAvatar(
-                            name = status.authorName,
+                            name = displayAuthor,
                             seed = status.authorJid.hashCode(),
                             size = 36.dp,
                             photoB64 = authorPhotoByJid[status.authorJid],
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                status.authorName,
+                                displayAuthor,
                                 color = Color.White,
                                 fontWeight = FontWeight.SemiBold,
                                 fontSize = 15.sp,
@@ -364,7 +421,15 @@ fun StatusViewerOverlay(
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text(FormatUtils.formatChatListTime(status.timestamp), color = Color.White.copy(alpha = 0.8f), fontSize = 12.sp)
-                                Text("• ${status.sourceKind.label}", color = Color.White.copy(alpha = 0.65f), fontSize = 11.sp)
+                                val stateTag = when {
+                                    status.localPath != null && File(status.localPath).exists() -> "Cached"
+                                    status.mediaState == MediaDownloadState.PREVIEW_ONLY -> "Preview"
+                                    status.mediaState == MediaDownloadState.FAILED -> "Retry"
+                                    else -> null
+                                }
+                                if (stateTag != null) {
+                                    Text("• $stateTag", color = Color.White.copy(alpha = 0.7f), fontSize = 11.sp)
+                                }
                                 if (isPaused) {
                                     Text("• Paused", color = Color(0xFF25D366), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                                 }

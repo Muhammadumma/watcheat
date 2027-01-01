@@ -78,6 +78,13 @@ class AppSettingsStore(context: Context) {
             notificationsEnabled = prefs.getBoolean("notifications_enabled", true),
             notificationSound = prefs.getBoolean("notification_sound", true),
             messagePreview = prefs.getBoolean("message_preview", true),
+            notifMessages = prefs.getBoolean("notif_messages", true),
+            notifMedia = prefs.getBoolean("notif_media", true),
+            notifStatus = prefs.getBoolean("notif_status", true),
+            notifExports = prefs.getBoolean("notif_exports", true),
+            notifApp = prefs.getBoolean("notif_app", true),
+            autoDownloadMedia = prefs.getBoolean("auto_download_media", true),
+            mediaRetentionDays = prefs.getInt("media_retention_days", 0),
             animationsEnabled = prefs.getBoolean("animations_enabled", true),
             hdMediaDefault = prefs.getBoolean("hd_media_default", false),
             cacheCapMb = prefs.getInt("cache_cap_mb", 512),
@@ -94,8 +101,8 @@ class AppSettingsStore(context: Context) {
             typingIndicators = prefs.getBoolean("priv_typing_indicators", true),
             broadcastOwnPresence = prefs.getBoolean("priv_broadcast_presence", true),
             contactNameFormat = runCatching {
-                ContactNameFormat.valueOf(prefs.getString("contact_name_format", ContactNameFormat.SAVED_WITH_PROFILE.name)!!)
-            }.getOrDefault(ContactNameFormat.SAVED_WITH_PROFILE),
+                ContactNameFormat.valueOf(prefs.getString("contact_name_format", ContactNameFormat.SAVED_NAME.name)!!)
+            }.getOrDefault(ContactNameFormat.SAVED_NAME),
             hideSensitivePreviews = prefs.getBoolean("hide_sensitive_previews", false),
             biometricLockEnabled = prefs.getBoolean("biometric_lock_enabled", false),
             autoLockTimeoutSecs = prefs.getInt("auto_lock_timeout_secs", 0),
@@ -117,6 +124,13 @@ class AppSettingsStore(context: Context) {
             .putBoolean("notifications_enabled", s.notificationsEnabled)
             .putBoolean("notification_sound", s.notificationSound)
             .putBoolean("message_preview", s.messagePreview)
+            .putBoolean("notif_messages", s.notifMessages)
+            .putBoolean("notif_media", s.notifMedia)
+            .putBoolean("notif_status", s.notifStatus)
+            .putBoolean("notif_exports", s.notifExports)
+            .putBoolean("notif_app", s.notifApp)
+            .putBoolean("auto_download_media", s.autoDownloadMedia)
+            .putInt("media_retention_days", s.mediaRetentionDays)
             .putBoolean("animations_enabled", s.animationsEnabled)
             .putBoolean("hd_media_default", s.hdMediaDefault)
             .putInt("cache_cap_mb", s.cacheCapMb)

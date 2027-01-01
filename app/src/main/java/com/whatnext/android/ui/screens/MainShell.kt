@@ -1,5 +1,8 @@
 package com.whatnext.android.ui.screens
 
+import android.app.Activity
+import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -15,18 +18,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.whatnext.android.contacts.ContactNameResolver
 import com.whatnext.android.contacts.ContactsDirectoryScreen
 import com.whatnext.android.data.WhatNextRepository
 import com.whatnext.android.i18n.WhatNextStrings
 import com.whatnext.android.model.*
 import com.whatnext.android.privacy.PrivacyDashboardScreen
+import com.whatnext.android.status.AddStatusSheet
 import com.whatnext.android.studio.engine.StudioProjectDb
 import com.whatnext.android.studio.model.*
 import com.whatnext.android.studio.ui.PhotoEditorScreen
-import com.whatnext.android.studio.ui.StudioHomeScreen
 import com.whatnext.android.studio.ui.VideoEditorScreen
 import com.whatnext.android.tools.SmartMediaToolsEngine
 import com.whatnext.android.tools.SmartToolsScreen
@@ -34,13 +39,10 @@ import com.whatnext.android.ui.components.EmptyPlaceholder
 import com.whatnext.android.ui.components.WhatNextAvatar
 import com.whatnext.android.ui.theme.LocalWhatNextColors
 import com.whatnext.android.ui.theme.ThemeMode
-import androidx.compose.ui.platform.LocalContext
-import android.net.Uri
 import kotlinx.coroutines.delay
 import java.io.File
 
 private sealed interface OverlayRoute {
-    data object None : OverlayRoute
     data class Conversation(val chatJid: String) : OverlayRoute
     data class ChatInfo(val chatJid: String) : OverlayRoute
     data object Settings : OverlayRoute
@@ -52,6 +54,7 @@ private sealed interface OverlayRoute {
     data object Contacts : OverlayRoute
     data object PrivacyDashboard : OverlayRoute
     data object Communities : OverlayRoute
+    data object MediaTools : OverlayRoute
     data class VideoEditor(val project: StudioProject) : OverlayRoute
     data class PhotoEditor(val project: StudioProject) : OverlayRoute
 }
@@ -61,26 +64,39 @@ private sealed interface OverlayRoute {
 fun MainShell(repo: WhatNextRepository, state: AppState) {
     val colors = LocalWhatNextColors.current
     val context = LocalContext.current
-    var route by remember { mutableStateOf<OverlayRoute>(OverlayRoute.None) }
+    val backStack = remember { mutableStateListOf<OverlayRoute>() }
     var showAccountSheet by remember { mutableStateOf(false) }
+    var showGlobalAddStatusSheet by remember { mutableStateOf(false) }
+    var showTextStatusComposer by remember { mutableStateOf(false) }
+    var lastBackPressMs by remember { mutableLongStateOf(0L) }
+
+    val activeRoute = backStack.lastOrNull()
+
+    fun pushRoute(r: OverlayRoute) {
+        if (backStack.lastOrNull() != r) backStack.add(r)
+    }
+
+    fun popRoute() {
+        if (backStack.isNotEmpty()) backStack.removeAt(backStack.lastIndex)
+    }
+
+    fun popToRoot() {
+        backStack.clear()
+    }
 
     val studioDb = remember(context) { StudioProjectDb(context) }
-    var studioProjects by remember { mutableStateOf(runCatching { studioDb.loadAllProjects() }.getOrDefault(emptyList())) }
     var studioExports by remember { mutableStateOf(runCatching { studioDb.loadExports() }.getOrDefault(emptyList())) }
-    var recoveryProject by remember { mutableStateOf(runCatching { studioDb.findCrashRecoveryProject() }.getOrNull()) }
 
     fun refreshStudio() {
-        studioProjects = runCatching { studioDb.loadAllProjects() }.getOrDefault(emptyList())
         studioExports = runCatching { studioDb.loadExports() }.getOrDefault(emptyList())
     }
 
-    fun openFileInStudio(file: File, isVideo: Boolean) {
-        val uri = Uri.fromFile(file).toString()
-        val info = SmartMediaToolsEngine.inspectMedia(context, file.absolutePath, file.name)
+    fun openUriInStatusEditor(uri: Uri, isVideo: Boolean, title: String) {
+        val info = SmartMediaToolsEngine.inspectMedia(context, uri.toString(), title)
         val project = if (isVideo) {
             val dur = info.durationMs.takeIf { it > 0L } ?: 5000L
             val proj = StudioProject(
-                name = file.nameWithoutExtension.take(24),
+                name = title.substringBeforeLast('.').take(24).ifBlank { "Status Video" },
                 type = StudioProjectType.WHATSAPP_STATUS,
                 aspectRatio = AspectRatioPreset.PORTRAIT_9_16,
             )
@@ -89,30 +105,90 @@ fun MainShell(repo: WhatNextRepository, state: AppState) {
                 clips = listOf(
                     TimelineClip(
                         trackId = mainTrk,
-                        mediaUri = uri,
-                        label = file.name.take(18),
+                        mediaUri = uri.toString(),
+                        label = title.take(18),
                         isVideo = true,
                         sourceOutMs = dur,
                         sourceDurationMs = dur,
                         mediaWidth = info.width,
                         mediaHeight = info.height,
-                        fileSizeBytes = file.length(),
-                        mimeType = "video/mp4",
+                        fileSizeBytes = info.fileSizeBytes,
+                        mimeType = info.mimeType.ifBlank { "video/mp4" },
                     ),
                 ),
             )
         } else {
             val proj = StudioProject(
-                name = file.nameWithoutExtension.take(24),
+                name = title.substringBeforeLast('.').take(24).ifBlank { "Status Photo" },
                 type = StudioProjectType.PHOTO,
                 aspectRatio = AspectRatioPreset.PORTRAIT_9_16,
             )
             val imgTrk = proj.tracks.first().id
-            proj.copy(clips = listOf(TimelineClip(trackId = imgTrk, mediaUri = uri, label = file.name.take(18), isImage = true)))
+            proj.copy(
+                clips = listOf(
+                    TimelineClip(
+                        trackId = imgTrk,
+                        mediaUri = uri.toString(),
+                        label = title.take(18),
+                        isImage = true,
+                    ),
+                ),
+            )
         }
         studioDb.saveProject(project)
         refreshStudio()
-        route = if (isVideo) OverlayRoute.VideoEditor(project) else OverlayRoute.PhotoEditor(project)
+        pushRoute(if (isVideo) OverlayRoute.VideoEditor(project) else OverlayRoute.PhotoEditor(project))
+    }
+
+    fun openFileInStudio(file: File, isVideo: Boolean) {
+        openUriInStatusEditor(Uri.fromFile(file), isVideo, file.name)
+    }
+
+    // Handle notification tap navigation cleanly
+    val pendingChat by repo.pendingOpenChatJid.collectAsState()
+    val pendingTab by repo.pendingOpenTab.collectAsState()
+
+    LaunchedEffect(pendingChat) {
+        val jid = pendingChat ?: return@LaunchedEffect
+        repo.consumePendingOpenChat()
+        popToRoot()
+        repo.markChatRead(jid)
+        pushRoute(OverlayRoute.Conversation(jid))
+    }
+
+    LaunchedEffect(pendingTab) {
+        val tab = pendingTab ?: return@LaunchedEffect
+        repo.consumePendingOpenTab()
+        popToRoot()
+        repo.setTab(tab)
+    }
+
+    // Normalize legacy/removed tabs back to CHATS
+    LaunchedEffect(state.currentTab) {
+        if (state.currentTab == MainTab.STUDIO || state.currentTab == MainTab.TOOLS || state.currentTab == MainTab.COMMUNITIES) {
+            repo.setTab(MainTab.CHATS)
+        }
+    }
+
+    // Proper Android Back Navigation Stack:
+    // overlay routes -> pop; non-Chats tab -> Chats; Chats -> double-back to exit
+    BackHandler(enabled = true) {
+        when {
+            showAccountSheet -> showAccountSheet = false
+            showGlobalAddStatusSheet -> showGlobalAddStatusSheet = false
+            showTextStatusComposer -> showTextStatusComposer = false
+            backStack.isNotEmpty() -> popRoute()
+            state.currentTab != MainTab.CHATS -> repo.setTab(MainTab.CHATS)
+            else -> {
+                val now = System.currentTimeMillis()
+                if (now - lastBackPressMs < 2000L) {
+                    (context as? Activity)?.finish()
+                } else {
+                    lastBackPressMs = now
+                    repo.showToast("Press back again to exit P Life")
+                }
+            }
+        }
     }
 
     LaunchedEffect(state.toastMessage) {
@@ -123,7 +199,7 @@ fun MainShell(repo: WhatNextRepository, state: AppState) {
     }
 
     Box(modifier = Modifier.fillMaxSize().background(colors.bgPanel).systemBarsPadding()) {
-        when (val r = route) {
+        when (val r = activeRoute) {
             is OverlayRoute.Conversation -> {
                 val chat = state.chats.firstOrNull { it.jid == r.chatJid }
                     ?: state.channels.firstOrNull { it.jid == r.chatJid }?.let {
@@ -140,9 +216,12 @@ fun MainShell(repo: WhatNextRepository, state: AppState) {
                 ConversationScreen(
                     chat = chat,
                     state = state,
-                    onBack = { route = OverlayRoute.None },
-                    onOpenInfo = { route = OverlayRoute.ChatInfo(chat.jid) },
-                    onStartCall = { video -> repo.startCall(chat.jid, chat.title, video) },
+                    onBack = ::popRoute,
+                    onOpenInfo = { pushRoute(OverlayRoute.ChatInfo(chat.jid)) },
+                    onStartCall = { video ->
+                        val name = if (chat.kind == ChatKind.DM) ContactNameResolver.resolve(chat, state.settings.contactNameFormat).primary else chat.title
+                        repo.startCall(chat.jid, name, video)
+                    },
                     onSendText = { text, q -> repo.sendText(chat.jid, text, q) },
                     onSendMedia = { kind, bytes, mime, cap, fn, sec, vo -> repo.sendMedia(chat.jid, kind, bytes, mime, cap, fn, null, sec, vo) },
                     onSendLocation = { name, lat, lng -> repo.sendLocation(chat.jid, name, lat, lng) },
@@ -178,21 +257,26 @@ fun MainShell(repo: WhatNextRepository, state: AppState) {
                 ChatInfoScreen(
                     chat = chat,
                     state = state,
-                    onBack = { route = OverlayRoute.Conversation(r.chatJid) },
-                    onStartCall = { video -> repo.startCall(chat.jid, chat.title, video) },
+                    onBack = ::popRoute,
+                    onStartCall = { video ->
+                        val name = if (chat.kind == ChatKind.DM) ContactNameResolver.resolve(chat, state.settings.contactNameFormat).primary else chat.title
+                        repo.startCall(chat.jid, name, video)
+                    },
                     onToggleMute = { repo.toggleChatMute(chat.jid) },
                     onToggleBlock = { repo.toggleChatBlock(chat.jid) },
                     onToggleLock = { repo.toggleChatLock(chat.jid) },
                     onToggleFavorite = { repo.toggleChatFavorite(chat.jid) },
                     onSetDisappearing = { secs -> repo.setDisappearingTimer(chat.jid, secs) },
+                    onSetCustomDisplayName = { name -> repo.setCustomContactName(chat.jid, name) },
+                    onUpdateSettings = repo::updateSettings,
                     onUpdateGroupPermissions = { p -> repo.updateGroupPermissions(chat.jid, p) },
                     onAddParticipants = { jids -> repo.addGroupParticipants(chat.jid, jids) },
                     onReviewJoinRequest = { jid, ok -> repo.reviewJoinRequest(chat.jid, jid, ok) },
                     onResetInviteLink = { repo.resetGroupInviteLink(chat.jid) },
                     onUpdateChannelInfo = { n, d -> repo.updateChannelInfo(chat.jid, n, d) },
-                    onOpenBusinessCatalog = { bizJid -> route = OverlayRoute.Business(BusinessPage.CATALOG, bizJid) },
-                    onDeleteOrLeave = { repo.deleteChat(chat.jid); route = OverlayRoute.None },
-                    onUnfollowChannel = { jid -> repo.unfollowChannel(jid); route = OverlayRoute.None },
+                    onOpenBusinessCatalog = { bizJid -> pushRoute(OverlayRoute.Business(BusinessPage.CATALOG, bizJid)) },
+                    onDeleteOrLeave = { repo.deleteChat(chat.jid); popToRoot() },
+                    onUnfollowChannel = { jid -> repo.unfollowChannel(jid); popToRoot() },
                     onShowToast = { repo.showToast(it) },
                 )
             }
@@ -202,8 +286,8 @@ fun MainShell(repo: WhatNextRepository, state: AppState) {
                     state = state,
                     initialPage = r.initial,
                     businessJid = r.businessJid ?: state.businessCatalogs.keys.firstOrNull() ?: "6289876543210@s.whatsapp.net",
-                    onBack = { route = OverlayRoute.None },
-                    onOpenChat = { jid -> route = OverlayRoute.Conversation(jid) },
+                    onBack = ::popRoute,
+                    onOpenChat = { jid -> pushRoute(OverlayRoute.Conversation(jid)) },
                     onUpdateSettings = repo::updateSettings,
                     onUpdateOwnBusinessProfile = repo::updateOwnBusinessProfile,
                     onAddToCart = repo::addToCart,
@@ -217,7 +301,7 @@ fun MainShell(repo: WhatNextRepository, state: AppState) {
                     onFilterChatsByLabel = { lblId ->
                         repo.setSelectedLabel(lblId)
                         repo.setTab(MainTab.CHATS)
-                        route = OverlayRoute.None
+                        popToRoot()
                     },
                     onShowToast = repo::showToast,
                 )
@@ -228,13 +312,16 @@ fun MainShell(repo: WhatNextRepository, state: AppState) {
                     state = state,
                     storageBreakdown = repo.computeStorageBreakdown(),
                     cacheBytes = repo.calculateCacheBytes(),
-                    onBack = { route = OverlayRoute.None },
-                    onOpenBusinessTools = { route = OverlayRoute.Business(BusinessPage.TOOLS) },
+                    onBack = ::popRoute,
+                    onOpenBusinessTools = { pushRoute(OverlayRoute.Business(BusinessPage.TOOLS)) },
+                    onOpenMediaTools = { pushRoute(OverlayRoute.MediaTools) },
+                    onOpenPrivacyDashboard = { pushRoute(OverlayRoute.PrivacyDashboard) },
+                    onSyncDeviceContacts = { repo.syncDeviceContacts() },
                     onUpdateSettings = repo::updateSettings,
                     onUpdateProfile = repo::updateOwnProfile,
                     onToggleBlock = repo::toggleChatBlock,
-                    onSwitchSlot = { slot -> repo.switchAccountSlot(slot); route = OverlayRoute.None },
-                    onLogoutOrExitDemo = { repo.exitDemoOrLogout(); route = OverlayRoute.None },
+                    onSwitchSlot = { slot -> repo.switchAccountSlot(slot); popToRoot() },
+                    onLogoutOrExitDemo = { repo.exitDemoOrLogout(); popToRoot() },
                     onSetAppLockPin = repo::setAppLockPin,
                     onSetChatLockPin = repo::setChatLockPin,
                     onClearCache = repo::clearCache,
@@ -247,17 +334,17 @@ fun MainShell(repo: WhatNextRepository, state: AppState) {
 
             is OverlayRoute.Archived -> {
                 val archived = state.chats.filter { it.archived && !it.locked && it.kind != ChatKind.CHANNEL }
-                SimpleChatListPage(WhatNextStrings.t("nav.archived", state.settings.locale), archived, { route = OverlayRoute.None }) { jid ->
+                SimpleChatListPage(WhatNextStrings.t("nav.archived", state.settings.locale), archived, state.settings.contactNameFormat, ::popRoute) { jid ->
                     repo.markChatRead(jid)
-                    route = OverlayRoute.Conversation(jid)
+                    pushRoute(OverlayRoute.Conversation(jid))
                 }
             }
 
             is OverlayRoute.Locked -> {
                 val locked = state.chats.filter { it.locked }
-                SimpleChatListPage(WhatNextStrings.t("nav.locked", state.settings.locale), locked, { route = OverlayRoute.None }) { jid ->
+                SimpleChatListPage(WhatNextStrings.t("nav.locked", state.settings.locale), locked, state.settings.contactNameFormat, ::popRoute) { jid ->
                     repo.markChatRead(jid)
-                    route = OverlayRoute.Conversation(jid)
+                    pushRoute(OverlayRoute.Conversation(jid))
                 }
             }
 
@@ -265,29 +352,30 @@ fun MainShell(repo: WhatNextRepository, state: AppState) {
                 NewChatFlowScreen(
                     state = state,
                     initialPage = r.initial,
-                    onBack = { route = OverlayRoute.None },
+                    onBack = ::popRoute,
                     onOpenDirect = { name, phone ->
                         val jid = repo.openOrCreateDirectChat(name, phone)
-                        route = OverlayRoute.Conversation(jid)
+                        popRoute()
+                        pushRoute(OverlayRoute.Conversation(jid))
                     },
                     onCreateGroup = { name, members ->
                         repo.createGroup(name, members)
-                        route = OverlayRoute.None
+                        popRoute()
                     },
                     onCreateBroadcast = repo::createBroadcastList,
                     onDeleteBroadcast = repo::deleteBroadcastList,
-                    onOpenChat = { jid -> route = OverlayRoute.Conversation(jid) },
-                    onOpenCommunities = { repo.setTab(MainTab.COMMUNITIES); route = OverlayRoute.None },
+                    onOpenChat = { jid -> pushRoute(OverlayRoute.Conversation(jid)) },
+                    onOpenCommunities = { pushRoute(OverlayRoute.Communities) },
                 )
             }
 
             is OverlayRoute.GlobalSearch -> {
                 GlobalSearchScreen(
                     state = state,
-                    onBack = { route = OverlayRoute.None },
+                    onBack = ::popRoute,
                     onOpenChat = { jid ->
                         repo.markChatRead(jid)
-                        route = OverlayRoute.Conversation(jid)
+                        pushRoute(OverlayRoute.Conversation(jid))
                     },
                     onAddRecent = repo::addRecentSearch,
                     onRemoveRecent = repo::removeRecentSearch,
@@ -298,8 +386,8 @@ fun MainShell(repo: WhatNextRepository, state: AppState) {
             is OverlayRoute.Contacts -> {
                 ContactsDirectoryScreen(
                     state = state,
-                    onBack = { route = OverlayRoute.None },
-                    onOpenChat = { jid -> repo.markChatRead(jid); route = OverlayRoute.Conversation(jid) },
+                    onBack = ::popRoute,
+                    onOpenChat = { jid -> repo.markChatRead(jid); pushRoute(OverlayRoute.Conversation(jid)) },
                     onStartCall = repo::startCall,
                     onChangeNameFormat = { fmt -> repo.updateSettings { it.copy(contactNameFormat = fmt) } },
                     onSetCustomName = repo::setCustomContactName,
@@ -309,13 +397,13 @@ fun MainShell(repo: WhatNextRepository, state: AppState) {
             is OverlayRoute.PrivacyDashboard -> {
                 PrivacyDashboardScreen(
                     state = state,
-                    onBack = { route = OverlayRoute.None },
-                    onOpenChat = { jid -> repo.markChatRead(jid); route = OverlayRoute.Conversation(jid) },
+                    onBack = ::popRoute,
+                    onOpenChat = { jid -> repo.markChatRead(jid); pushRoute(OverlayRoute.Conversation(jid)) },
                     onSetWhatsAppPrivacy = repo::setWhatsAppPrivacy,
                     onSetBroadcastOwnPresence = repo::setBroadcastOwnPresence,
                     onUpdateSettings = repo::updateSettings,
-                    onRequestSetPin = { route = OverlayRoute.Settings },
-                    onLockNow = { repo.lockAppNow(); route = OverlayRoute.None },
+                    onRequestSetPin = { pushRoute(OverlayRoute.Settings) },
+                    onLockNow = { repo.lockAppNow(); popToRoot() },
                     onShowToast = repo::showToast,
                 )
             }
@@ -323,12 +411,12 @@ fun MainShell(repo: WhatNextRepository, state: AppState) {
             is OverlayRoute.Communities -> {
                 Column(modifier = Modifier.fillMaxSize()) {
                     Row(modifier = Modifier.fillMaxWidth().height(50.dp).background(colors.bgPanel).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = { route = OverlayRoute.None }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = colors.textPrimary) }
+                        IconButton(onClick = ::popRoute) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = colors.textPrimary) }
                         Text("Communities", color = colors.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                     }
                     CommunitiesTab(
                         state = state,
-                        onOpenGroup = { jid -> route = OverlayRoute.Conversation(jid) },
+                        onOpenGroup = { jid -> pushRoute(OverlayRoute.Conversation(jid)) },
                         onCreateCommunity = repo::createCommunity,
                         onAddSubgroup = repo::addCommunitySubgroup,
                         onLeaveCommunity = repo::leaveCommunity,
@@ -338,10 +426,28 @@ fun MainShell(repo: WhatNextRepository, state: AppState) {
                 }
             }
 
+            is OverlayRoute.MediaTools -> {
+                Column(modifier = Modifier.fillMaxSize().background(colors.bgPanel)) {
+                    Row(modifier = Modifier.fillMaxWidth().height(50.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = ::popRoute) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = colors.textPrimary) }
+                        Text("Storage & Media Tools", color = colors.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    SmartToolsScreen(
+                        exports = studioExports,
+                        onToggleExportFavorite = { rec -> studioDb.toggleExportFavorite(rec.id, !rec.isFavorite); refreshStudio() },
+                        onDeleteExport = { rec -> studioDb.deleteExport(rec.id); refreshStudio() },
+                        onOpenContacts = { pushRoute(OverlayRoute.Contacts) },
+                        onOpenPrivacyDashboard = { pushRoute(OverlayRoute.PrivacyDashboard) },
+                        onOpenMediaInStudio = ::openFileInStudio,
+                        onShowToast = repo::showToast,
+                    )
+                }
+            }
+
             is OverlayRoute.VideoEditor -> {
                 VideoEditorScreen(
                     initialProject = r.project,
-                    onBack = { refreshStudio(); route = OverlayRoute.None },
+                    onBack = { refreshStudio(); popRoute() },
                     onSaveProject = { p -> studioDb.saveProject(p); refreshStudio() },
                     onExportRecorded = { rec -> studioDb.recordExport(rec); refreshStudio() },
                     onShowToast = repo::showToast,
@@ -351,34 +457,59 @@ fun MainShell(repo: WhatNextRepository, state: AppState) {
             is OverlayRoute.PhotoEditor -> {
                 PhotoEditorScreen(
                     initialProject = r.project,
-                    onBack = { refreshStudio(); route = OverlayRoute.None },
+                    onBack = { refreshStudio(); popRoute() },
                     onSaveProject = { p -> studioDb.saveProject(p); refreshStudio() },
                     onExportRecorded = { rec -> studioDb.recordExport(rec); refreshStudio() },
                     onShowToast = repo::showToast,
                 )
             }
 
-            is OverlayRoute.None -> {
+            null -> {
                 Column(modifier = Modifier.fillMaxSize()) {
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                         when (state.currentTab) {
-                            MainTab.CHATS -> ChatsTab(
+                            MainTab.UPDATES -> UpdatesTab(
                                 state = state,
-                                onOpenChat = { jid -> repo.markChatRead(jid); route = OverlayRoute.Conversation(jid) },
-                                onOpenArchived = { route = OverlayRoute.Archived },
-                                onOpenLocked = { route = OverlayRoute.Locked },
-                                onOpenNewChat = { route = OverlayRoute.NewChat(NewChatSubpage.PICKER) },
-                                onOpenNewGroup = { route = OverlayRoute.NewChat(NewChatSubpage.GROUP_PARTICIPANTS) },
-                                onOpenBroadcasts = { route = OverlayRoute.NewChat(NewChatSubpage.BROADCAST_LISTS) },
-                                onOpenStarred = { route = OverlayRoute.NewChat(NewChatSubpage.STARRED_ALL) },
-                                onOpenBusinessTools = { route = OverlayRoute.Business(BusinessPage.TOOLS) },
-                                onOpenPayments = { route = OverlayRoute.Business(BusinessPage.PAYMENTS) },
-                                onOpenSettings = { route = OverlayRoute.Settings },
+                                onOpenChannel = { jid -> pushRoute(OverlayRoute.Conversation(jid)) },
+                                onFollowChannel = repo::followChannel,
+                                onCreateChannel = repo::createChannel,
+                                onPostTextStatus = repo::postTextStatus,
+                                onPostMediaStatus = repo::postMediaStatus,
+                                onMarkStatusSeen = repo::markStatusSeen,
+                                onRequestStatusMedia = repo::requestStatusMedia,
+                                onCancelStatusMedia = repo::cancelStatusMediaRequest,
+                                onToggleStatusHeart = repo::toggleStatusHeart,
+                                onReplyStatus = { jid, text -> repo.sendText(jid, text); pushRoute(OverlayRoute.Conversation(jid)) },
+                                onToggleStatusMute = repo::toggleStatusMute,
+                                onUpdateStatusPrivacy = { mode -> repo.updateSettings { it.copy(statusAudienceMode = mode) } },
+                                onOpenAddStatusPicker = { showGlobalAddStatusSheet = true },
+                                onOpenMediaInStudio = ::openFileInStudio,
+                                onShowToast = repo::showToast,
+                            )
+                            MainTab.CALLS -> CallsTab(
+                                state = state,
+                                onStartCall = repo::startCall,
+                                onShowToast = repo::showToast,
+                            )
+                            else -> ChatsTab(
+                                state = state,
+                                onOpenChat = { jid -> repo.markChatRead(jid); pushRoute(OverlayRoute.Conversation(jid)) },
+                                onOpenArchived = { pushRoute(OverlayRoute.Archived) },
+                                onOpenLocked = { pushRoute(OverlayRoute.Locked) },
+                                onOpenNewChat = { pushRoute(OverlayRoute.NewChat(NewChatSubpage.PICKER)) },
+                                onOpenNewGroup = { pushRoute(OverlayRoute.NewChat(NewChatSubpage.GROUP_PARTICIPANTS)) },
+                                onOpenBroadcasts = { pushRoute(OverlayRoute.NewChat(NewChatSubpage.BROADCAST_LISTS)) },
+                                onOpenStarred = { pushRoute(OverlayRoute.NewChat(NewChatSubpage.STARRED_ALL)) },
+                                onOpenBusinessTools = { pushRoute(OverlayRoute.Business(BusinessPage.TOOLS)) },
+                                onOpenPayments = { pushRoute(OverlayRoute.Business(BusinessPage.PAYMENTS)) },
+                                onOpenSettings = { pushRoute(OverlayRoute.Settings) },
                                 onOpenAccountMenu = { showAccountSheet = true },
-                                onOpenGlobalSearch = { route = OverlayRoute.GlobalSearch },
-                                onOpenContacts = { route = OverlayRoute.Contacts },
-                                onOpenCommunities = { route = OverlayRoute.Communities },
-                                onOpenPrivacyDashboard = { route = OverlayRoute.PrivacyDashboard },
+                                onOpenGlobalSearch = { pushRoute(OverlayRoute.GlobalSearch) },
+                                onOpenContacts = { pushRoute(OverlayRoute.Contacts) },
+                                onOpenCommunities = { pushRoute(OverlayRoute.Communities) },
+                                onOpenPrivacyDashboard = { pushRoute(OverlayRoute.PrivacyDashboard) },
+                                onOpenCameraStatus = { showGlobalAddStatusSheet = true },
+                                onOpenMediaTools = { pushRoute(OverlayRoute.MediaTools) },
                                 onConnectLiveWhatsapp = { repo.switchToLiveWhatsappConnect() },
                                 onRefreshSync = repo::refreshSync,
                                 onFilterChange = repo::setChatFilter,
@@ -394,119 +525,23 @@ fun MainShell(repo: WhatNextRepository, state: AppState) {
                                 onClearChat = { jid -> repo.clearChat(jid) },
                                 onDeleteChat = { jid -> repo.deleteChat(jid) },
                             )
-                            MainTab.UPDATES -> UpdatesTab(
-                                state = state,
-                                onOpenChannel = { jid -> route = OverlayRoute.Conversation(jid) },
-                                onFollowChannel = repo::followChannel,
-                                onCreateChannel = repo::createChannel,
-                                onPostTextStatus = repo::postTextStatus,
-                                onPostMediaStatus = repo::postMediaStatus,
-                                onMarkStatusSeen = repo::markStatusSeen,
-                                onRequestStatusMedia = repo::requestStatusMedia,
-                                onToggleStatusHeart = repo::toggleStatusHeart,
-                                onReplyStatus = { jid, text -> repo.sendText(jid, text); route = OverlayRoute.Conversation(jid) },
-                                onToggleStatusMute = repo::toggleStatusMute,
-                                onUpdateStatusPrivacy = { mode -> repo.updateSettings { it.copy(statusAudienceMode = mode) } },
-                                onCreateStatusInStudio = {
-                                    val proj = StudioProject(
-                                        name = "Status ${System.currentTimeMillis() % 10000}",
-                                        type = StudioProjectType.WHATSAPP_STATUS,
-                                        aspectRatio = AspectRatioPreset.PORTRAIT_9_16,
-                                    )
-                                    studioDb.saveProject(proj)
-                                    refreshStudio()
-                                    route = OverlayRoute.VideoEditor(proj)
-                                },
-                                onOpenMediaInStudio = ::openFileInStudio,
-                                onShowToast = repo::showToast,
-                            )
-                            MainTab.STUDIO -> StudioHomeScreen(
-                                projects = studioProjects,
-                                crashRecoveryProject = recoveryProject,
-                                onCreateStatus = {
-                                    val proj = StudioProject(
-                                        name = "WhatsApp Status",
-                                        type = StudioProjectType.WHATSAPP_STATUS,
-                                        aspectRatio = AspectRatioPreset.PORTRAIT_9_16,
-                                    )
-                                    studioDb.saveProject(proj)
-                                    refreshStudio()
-                                    route = OverlayRoute.VideoEditor(proj)
-                                },
-                                onNewVideoProject = {
-                                    val proj = StudioProject(name = "Video Project", type = StudioProjectType.VIDEO)
-                                    studioDb.saveProject(proj)
-                                    refreshStudio()
-                                    route = OverlayRoute.VideoEditor(proj)
-                                },
-                                onNewPhotoProject = {
-                                    val proj = StudioProject(name = "Photo Edit", type = StudioProjectType.PHOTO)
-                                    studioDb.saveProject(proj)
-                                    refreshStudio()
-                                    route = OverlayRoute.PhotoEditor(proj)
-                                },
-                                onNewBlankCanvas = {
-                                    val proj = StudioProject(name = "Blank Canvas", type = StudioProjectType.BLANK_CANVAS, aspectRatio = AspectRatioPreset.SQUARE_1_1)
-                                    studioDb.saveProject(proj)
-                                    refreshStudio()
-                                    route = OverlayRoute.VideoEditor(proj)
-                                },
-                                onOpenProject = { proj ->
-                                    route = if (proj.type == StudioProjectType.PHOTO) OverlayRoute.PhotoEditor(proj)
-                                    else OverlayRoute.VideoEditor(proj)
-                                },
-                                onDuplicateProject = { proj -> studioDb.duplicateProject(proj.id); refreshStudio() },
-                                onRenameProject = { proj, name -> studioDb.renameProject(proj.id, name); refreshStudio() },
-                                onDeleteProject = { proj -> studioDb.deleteProject(proj.id); refreshStudio() },
-                                onOpenTools = { repo.setTab(MainTab.TOOLS) },
-                                onDismissRecovery = {
-                                    recoveryProject?.let { studioDb.saveProject(it.copy(crashDirty = false)) }
-                                    recoveryProject = null
-                                    refreshStudio()
-                                },
-                            )
-                            MainTab.TOOLS -> SmartToolsScreen(
-                                exports = studioExports,
-                                onToggleExportFavorite = { rec -> studioDb.toggleExportFavorite(rec.id, !rec.isFavorite); refreshStudio() },
-                                onDeleteExport = { rec -> studioDb.deleteExport(rec.id); refreshStudio() },
-                                onOpenContacts = { route = OverlayRoute.Contacts },
-                                onOpenPrivacyDashboard = { route = OverlayRoute.PrivacyDashboard },
-                                onOpenMediaInStudio = ::openFileInStudio,
-                                onShowToast = repo::showToast,
-                            )
-                            MainTab.COMMUNITIES -> CommunitiesTab(
-                                state = state,
-                                onOpenGroup = { jid -> route = OverlayRoute.Conversation(jid) },
-                                onCreateCommunity = repo::createCommunity,
-                                onAddSubgroup = repo::addCommunitySubgroup,
-                                onLeaveCommunity = repo::leaveCommunity,
-                                onJoinViaLink = repo::joinCommunityByLink,
-                                onShowToast = repo::showToast,
-                            )
-                            MainTab.CALLS -> CallsTab(
-                                state = state,
-                                onStartCall = repo::startCall,
-                                onShowToast = repo::showToast,
-                            )
                         }
                     }
 
-                    // 5-tab Bottom Navigation Bar: Chats | Updates | Studio | Tools | Calls
-                    HorizontalDivider(color = colors.navDivider, thickness = 1.dp)
+                    // Clean 3-tab WhatsApp Bottom Navigation: Chats | Updates | Calls
+                    HorizontalDivider(color = colors.navDivider, thickness = 0.8.dp)
                     val locale = state.settings.locale
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(68.dp)
+                            .height(64.dp)
                             .background(colors.bgNavBar)
-                            .padding(horizontal = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceAround,
+                            .padding(horizontal = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         BottomNavItem(Icons.Filled.Chat, WhatNextStrings.t("nav.chats", locale), state.currentTab == MainTab.CHATS, state.totalUnreadChats) { repo.setTab(MainTab.CHATS) }
                         BottomNavItem(Icons.Filled.TrackChanges, WhatNextStrings.t("nav.updates", locale), state.currentTab == MainTab.UPDATES, state.unseenStatusCount) { repo.setTab(MainTab.UPDATES) }
-                        BottomNavItem(Icons.Filled.MovieCreation, "Studio", state.currentTab == MainTab.STUDIO, 0) { repo.setTab(MainTab.STUDIO) }
-                        BottomNavItem(Icons.Filled.Build, "Tools", state.currentTab == MainTab.TOOLS, 0) { repo.setTab(MainTab.TOOLS) }
                         BottomNavItem(Icons.Filled.Call, WhatNextStrings.t("nav.calls", locale), state.currentTab == MainTab.CALLS, state.missedCallsCount) { repo.setTab(MainTab.CALLS) }
                     }
                 }
@@ -527,7 +562,7 @@ fun MainShell(repo: WhatNextRepository, state: AppState) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = 84.dp, start = 24.dp, end = 24.dp)
+                    .padding(bottom = 80.dp, start = 24.dp, end = 24.dp)
                     .clip(RoundedCornerShape(20.dp))
                     .background(colors.contextMenu)
                     .padding(horizontal = 18.dp, vertical = 10.dp),
@@ -535,6 +570,32 @@ fun MainShell(repo: WhatNextRepository, state: AppState) {
                 Text(msg, color = colors.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
             }
         }
+    }
+
+    if (showGlobalAddStatusSheet) {
+        AddStatusSheet(
+            onDismiss = { showGlobalAddStatusSheet = false },
+            onPickTextStatus = {
+                showGlobalAddStatusSheet = false
+                showTextStatusComposer = true
+            },
+            onPickMedia = { uri, isVideo, name ->
+                showGlobalAddStatusSheet = false
+                openUriInStatusEditor(uri, isVideo, name)
+            },
+            onShowToast = repo::showToast,
+        )
+    }
+
+    if (showTextStatusComposer) {
+        TextStatusComposerDialog(
+            onDismiss = { showTextStatusComposer = false },
+            onPost = { text, bg, font ->
+                repo.postTextStatus(text, bg, font)
+                showTextStatusComposer = false
+                repo.setTab(MainTab.UPDATES)
+            },
+        )
     }
 
     if (showAccountSheet) {
@@ -552,11 +613,12 @@ fun MainShell(repo: WhatNextRepository, state: AppState) {
                     }
                 }
                 HorizontalDivider(color = colors.border)
-                SheetActionRow(Icons.Filled.Groups, "Communities") { showAccountSheet = false; route = OverlayRoute.Communities }
-                SheetActionRow(Icons.Filled.Contacts, "Contacts & Profiles") { showAccountSheet = false; route = OverlayRoute.Contacts }
-                SheetActionRow(Icons.Filled.Shield, "Presence & Privacy Dashboard") { showAccountSheet = false; route = OverlayRoute.PrivacyDashboard }
-                SheetActionRow(Icons.Filled.Storefront, "Business tools") { showAccountSheet = false; route = OverlayRoute.Business(BusinessPage.TOOLS) }
-                SheetActionRow(Icons.Filled.Settings, "Settings") { showAccountSheet = false; route = OverlayRoute.Settings }
+                SheetActionRow(Icons.Filled.Contacts, "Contacts & Profiles") { showAccountSheet = false; pushRoute(OverlayRoute.Contacts) }
+                SheetActionRow(Icons.Filled.Groups, "Communities") { showAccountSheet = false; pushRoute(OverlayRoute.Communities) }
+                SheetActionRow(Icons.Filled.Shield, "Presence & Privacy Dashboard") { showAccountSheet = false; pushRoute(OverlayRoute.PrivacyDashboard) }
+                SheetActionRow(Icons.Filled.Storage, "Storage & Media Tools") { showAccountSheet = false; pushRoute(OverlayRoute.MediaTools) }
+                SheetActionRow(Icons.Filled.Storefront, "Business tools") { showAccountSheet = false; pushRoute(OverlayRoute.Business(BusinessPage.TOOLS)) }
+                SheetActionRow(Icons.Filled.Settings, "Settings") { showAccountSheet = false; pushRoute(OverlayRoute.Settings) }
                 SheetActionRow(if (colors.isDark) Icons.Filled.LightMode else Icons.Filled.DarkMode, if (colors.isDark) "Switch to Light theme" else "Switch to Dark theme") {
                     repo.updateSettings { it.copy(themeMode = if (colors.isDark) ThemeMode.LIGHT else ThemeMode.DARK) }
                     showAccountSheet = false
@@ -577,14 +639,14 @@ fun MainShell(repo: WhatNextRepository, state: AppState) {
 private fun BottomNavItem(icon: ImageVector, label: String, selected: Boolean, badge: Int, onClick: () -> Unit) {
     val colors = LocalWhatNextColors.current
     Column(
-        modifier = Modifier.width(78.dp).clickable(onClick = onClick).padding(vertical = 4.dp),
+        modifier = Modifier.width(96.dp).clickable(onClick = onClick).padding(vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(3.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         Box(contentAlignment = Alignment.Center) {
             Box(
                 modifier = Modifier
-                    .width(56.dp)
+                    .width(60.dp)
                     .height(30.dp)
                     .clip(RoundedCornerShape(15.dp))
                     .background(if (selected) colors.chipActive else colors.bgNavBar),
@@ -596,7 +658,7 @@ private fun BottomNavItem(icon: ImageVector, label: String, selected: Boolean, b
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .offset(x = (-6).dp, y = (-2).dp)
+                        .offset(x = (-8).dp, y = (-2).dp)
                         .defaultMinSize(minWidth = 17.dp)
                         .height(17.dp)
                         .clip(RoundedCornerShape(9.dp))
@@ -610,22 +672,22 @@ private fun BottomNavItem(icon: ImageVector, label: String, selected: Boolean, b
         }
         Text(
             label,
-            color = if (selected) (if (colors.isDark) colors.navSelectedGlyph else colors.textPrimary) else colors.navInactiveInk,
-            fontSize = 11.5.sp,
+            color = if (selected) (if (colors.isDark) colors.textPrimary else colors.textPrimary) else colors.navInactiveInk,
+            fontSize = 12.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
         )
     }
 }
 
 @Composable
-private fun SimpleChatListPage(title: String, chats: List<Chat>, onBack: () -> Unit, onOpen: (String) -> Unit) {
+private fun SimpleChatListPage(title: String, chats: List<Chat>, nameFormat: ContactNameFormat, onBack: () -> Unit, onOpen: (String) -> Unit) {
     val colors = LocalWhatNextColors.current
     Column(modifier = Modifier.fillMaxSize().background(colors.bgPanel)) {
-        Row(modifier = Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(modifier = Modifier.fillMaxWidth().height(54.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = colors.textPrimary) }
-            Text(title, color = colors.textPrimary, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+            Text(title, color = colors.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
         }
         if (chats.isEmpty()) EmptyPlaceholder(Icons.Filled.Inbox, "No $title")
-        else LazyColumn { items(chats, key = { it.jid }) { c -> ChatRowItem(c, onClick = { onOpen(c.jid) }) } }
+        else LazyColumn { items(chats, key = { it.jid }) { c -> ChatRowItem(c, nameFormat = nameFormat, onClick = { onOpen(c.jid) }) } }
     }
 }

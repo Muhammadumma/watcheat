@@ -1,5 +1,6 @@
 package com.whatnext.android.studio.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -64,6 +65,15 @@ fun PhotoEditorScreen(
     var exportFormat by remember { mutableStateOf(project.exportConfig.imageFormat) }
     var exportQuality by remember { mutableIntStateOf(project.exportConfig.imageQuality) }
     var exportMaxDim by remember { mutableIntStateOf(1440) }
+    var showLeaveConfirm by remember { mutableStateOf(false) }
+
+    BackHandler {
+        if (exporting) showLeaveConfirm = true
+        else {
+            onSaveProject(project.copy(crashDirty = false))
+            onBack()
+        }
+    }
 
     val sourceBitmap = remember(primaryClip?.mediaUri) {
         primaryClip?.mediaUri?.let { PhotoRenderEngine.decodeSampled(context, it, maxDim = 1080) }
@@ -315,6 +325,25 @@ fun PhotoEditorScreen(
                 }
             }
         }
+    }
+
+    if (showLeaveConfirm) {
+        AlertDialog(
+            onDismissRequest = { showLeaveConfirm = false },
+            containerColor = colors.popup,
+            title = { Text("Export in progress", color = colors.textPrimary) },
+            text = { Text("Your photo is still exporting. Continue editing or leave now?", color = colors.textSecondary) },
+            confirmButton = {
+                TextButton(onClick = { showLeaveConfirm = false }) { Text("Stay", color = colors.accent) }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showLeaveConfirm = false
+                    onSaveProject(project.copy(crashDirty = false))
+                    onBack()
+                }) { Text("Leave", color = colors.danger) }
+            },
+        )
     }
 }
 

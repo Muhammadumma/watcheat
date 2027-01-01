@@ -53,6 +53,8 @@ fun ChatsTab(
     onOpenContacts: () -> Unit = {},
     onOpenCommunities: () -> Unit = {},
     onOpenPrivacyDashboard: () -> Unit = {},
+    onOpenCameraStatus: () -> Unit = {},
+    onOpenMediaTools: () -> Unit = {},
     onConnectLiveWhatsapp: () -> Unit = {},
     onRefreshSync: () -> Unit = {},
     onFilterChange: (ChatFilter) -> Unit,
@@ -73,14 +75,17 @@ fun ChatsTab(
     var menuChat by remember { mutableStateOf<Chat?>(null) }
     var labelSheetChat by remember { mutableStateOf<Chat?>(null) }
     var showTopMenu by remember { mutableStateOf(false) }
+    val selectedJids = remember { mutableStateListOf<String>() }
+    val multiSelectMode = selectedJids.isNotEmpty()
 
     val q = state.searchQuery.trim()
-    val visibleChats = remember(state.chats, state.chatFilter, state.selectedLabelId, q) {
+    val visibleChats = remember(state.chats, state.chatFilter, state.selectedLabelId, q, state.settings.contactNameFormat) {
         state.chats.filter { chat ->
             if (chat.kind == ChatKind.CHANNEL) return@filter false
             if (chat.locked) return@filter false
             if (q.isNotEmpty()) {
-                val haystack = "${chat.title} ${chat.preview} ${chat.previewSender.orEmpty()}".lowercase()
+                val resolved = ContactNameResolver.resolve(chat, state.settings.contactNameFormat)
+                val haystack = "${resolved.primary} ${resolved.secondary.orEmpty()} ${chat.title} ${chat.phoneNumber.orEmpty()} ${chat.preview} ${chat.previewSender.orEmpty()}".lowercase()
                 val words = q.lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
                 if (!words.all { haystack.contains(it) }) return@filter false
             } else if (chat.archived) {
@@ -102,49 +107,80 @@ fun ChatsTab(
 
     Box(modifier = Modifier.fillMaxSize().background(colors.bgPanel)) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Mobile home header
-            Row(
-                modifier = Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = if (state.isDemo) "P Life • Demo" else "P Life",
-                    color = if (colors.isDark) colors.textPrimary else colors.accent,
-                    fontSize = 23.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = onOpenGlobalSearch) {
-                        Icon(Icons.Filled.Search, contentDescription = "Search", tint = colors.textPrimary)
-                    }
-                    Box {
-                        IconButton(onClick = { showTopMenu = true }) {
-                            Icon(Icons.Filled.MoreVert, contentDescription = "Menu", tint = colors.textPrimary)
+            // Compact WhatsApp-style header (switches to multi-select action bar on long-press)
+            if (multiSelectMode) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().height(54.dp).background(colors.chipActive).padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { selectedJids.clear() }) {
+                            Icon(Icons.Filled.Close, contentDescription = "Cancel", tint = colors.textPrimary)
                         }
-                        DropdownMenu(expanded = showTopMenu, onDismissRequest = { showTopMenu = false }, containerColor = colors.popup) {
-                            DropdownMenuItem(text = { Text(WhatNextStrings.t("chats.new_group", locale), color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenNewGroup() })
-                            DropdownMenuItem(text = { Text(WhatNextStrings.t("chats.broadcast_lists", locale), color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenBroadcasts() })
-                            DropdownMenuItem(text = { Text("Communities", color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenCommunities() })
-                            DropdownMenuItem(text = { Text("Contacts & Profiles", color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenContacts() })
-                            DropdownMenuItem(text = { Text("Presence & Privacy", color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenPrivacyDashboard() })
-                            DropdownMenuItem(text = { Text(WhatNextStrings.t("profile.starred_messages", locale), color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenStarred() })
-                            DropdownMenuItem(text = { Text(WhatNextStrings.t("business.tools", locale), color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenBusinessTools() })
-                            DropdownMenuItem(text = { Text(WhatNextStrings.t("shell.action_payments", locale), color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenPayments() })
-                            if (!state.isDemo && !state.isLocalOnly) {
-                                DropdownMenuItem(text = { Text("Refresh sync", color = colors.textPrimary) }, onClick = { showTopMenu = false; onRefreshSync() })
+                        Text("${selectedJids.size}", color = colors.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Row {
+                        IconButton(onClick = { selectedJids.toList().forEach(onTogglePin); selectedJids.clear() }) {
+                            Icon(Icons.Filled.PushPin, contentDescription = "Pin", tint = colors.textPrimary)
+                        }
+                        IconButton(onClick = { selectedJids.toList().forEach(onToggleMute); selectedJids.clear() }) {
+                            Icon(Icons.Filled.VolumeOff, contentDescription = "Mute", tint = colors.textPrimary)
+                        }
+                        IconButton(onClick = { selectedJids.toList().forEach(onToggleArchive); selectedJids.clear() }) {
+                            Icon(Icons.Filled.Archive, contentDescription = "Archive", tint = colors.textPrimary)
+                        }
+                        IconButton(onClick = {
+                            selectedJids.toList().forEach { jid ->
+                                state.chats.firstOrNull { it.jid == jid }?.let(onToggleRead)
                             }
-                            DropdownMenuItem(text = { Text(WhatNextStrings.t("nav.settings", locale), color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenSettings() })
+                            selectedJids.clear()
+                        }) {
+                            Icon(Icons.Filled.MarkChatRead, contentDescription = "Mark read", tint = colors.textPrimary)
+                        }
+                        IconButton(onClick = { selectedJids.toList().forEach(onDeleteChat); selectedJids.clear() }) {
+                            Icon(Icons.Filled.Delete, contentDescription = "Delete", tint = colors.danger)
                         }
                     }
-                    Box(modifier = Modifier.padding(start = 4.dp).clickable(onClick = onOpenAccountMenu)) {
-                        WhatNextAvatar(
-                            name = state.ownProfile.name,
-                            seed = 0,
-                            size = 30.dp,
-                            photoB64 = state.ownProfile.photoB64,
-                            isOwn = true,
-                        )
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth().height(54.dp).padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = if (state.isDemo) "P Life • Demo" else "P Life",
+                        color = if (colors.isDark) colors.textPrimary else colors.accent,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = onOpenCameraStatus) {
+                            Icon(Icons.Filled.CameraAlt, contentDescription = "Add status", tint = colors.textPrimary, modifier = Modifier.size(22.dp))
+                        }
+                        IconButton(onClick = onOpenGlobalSearch) {
+                            Icon(Icons.Filled.Search, contentDescription = "Search", tint = colors.textPrimary, modifier = Modifier.size(23.dp))
+                        }
+                        Box {
+                            IconButton(onClick = { showTopMenu = true }) {
+                                Icon(Icons.Filled.MoreVert, contentDescription = "Menu", tint = colors.textPrimary, modifier = Modifier.size(23.dp))
+                            }
+                            DropdownMenu(expanded = showTopMenu, onDismissRequest = { showTopMenu = false }, containerColor = colors.popup) {
+                                DropdownMenuItem(text = { Text(WhatNextStrings.t("chats.new_group", locale), color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenNewGroup() })
+                                DropdownMenuItem(text = { Text(WhatNextStrings.t("chats.broadcast_lists", locale), color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenBroadcasts() })
+                                DropdownMenuItem(text = { Text("Contacts & Profiles", color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenContacts() })
+                                DropdownMenuItem(text = { Text("Communities", color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenCommunities() })
+                                DropdownMenuItem(text = { Text("Presence & Privacy", color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenPrivacyDashboard() })
+                                DropdownMenuItem(text = { Text("Storage & Media Tools", color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenMediaTools() })
+                                DropdownMenuItem(text = { Text(WhatNextStrings.t("profile.starred_messages", locale), color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenStarred() })
+                                DropdownMenuItem(text = { Text(WhatNextStrings.t("business.tools", locale), color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenBusinessTools() })
+                                if (!state.isDemo && !state.isLocalOnly) {
+                                    DropdownMenuItem(text = { Text("Refresh sync", color = colors.textPrimary) }, onClick = { showTopMenu = false; onRefreshSync() })
+                                }
+                                DropdownMenuItem(text = { Text(WhatNextStrings.t("nav.settings", locale), color = colors.textPrimary) }, onClick = { showTopMenu = false; onOpenSettings() })
+                            }
+                        }
                     }
                 }
             }
@@ -226,25 +262,25 @@ fun ChatsTab(
                 }
             }
 
-            // Search pill (bgSearch, radius 20dp)
+            // Compact Search pill
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 4.dp)
-                    .height(42.dp)
-                    .clip(RoundedCornerShape(21.dp))
+                    .padding(horizontal = 14.dp, vertical = 2.dp)
+                    .height(40.dp)
+                    .clip(RoundedCornerShape(20.dp))
                     .background(colors.bgSearch)
                     .padding(horizontal = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Icon(Icons.Filled.Search, contentDescription = null, tint = colors.textSecondary, modifier = Modifier.size(20.dp))
+                Icon(Icons.Filled.Search, contentDescription = null, tint = colors.textSecondary, modifier = Modifier.size(19.dp))
                 Box(modifier = Modifier.weight(1f)) {
                     if (state.searchQuery.isEmpty()) {
                         Text(
-                            text = WhatNextStrings.t("chats.search_hint_mobile", locale).ifBlank { "Ask Meta AI or Search" },
+                            text = "Search…",
                             color = colors.textSecondary,
-                            fontSize = 15.sp,
+                            fontSize = 14.5.sp,
                         )
                     }
                     BasicTextField(
@@ -275,7 +311,8 @@ fun ChatsTab(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 WhatNextChip(WhatNextStrings.t("chats.filter_all", locale), state.selectedLabelId == null && state.chatFilter == ChatFilter.ALL, { onFilterChange(ChatFilter.ALL) })
-                WhatNextChip(WhatNextStrings.t("chats.filter_unread", locale), state.selectedLabelId == null && state.chatFilter == ChatFilter.UNREAD, { onFilterChange(ChatFilter.UNREAD) })
+                val unreadLabel = if (state.totalUnreadChats > 0) "${WhatNextStrings.t("chats.filter_unread", locale)} ${state.totalUnreadChats}" else WhatNextStrings.t("chats.filter_unread", locale)
+                WhatNextChip(unreadLabel, state.selectedLabelId == null && state.chatFilter == ChatFilter.UNREAD, { onFilterChange(ChatFilter.UNREAD) })
                 WhatNextChip(WhatNextStrings.t("chats.filter_favorites", locale), state.selectedLabelId == null && state.chatFilter == ChatFilter.FAVORITES, { onFilterChange(ChatFilter.FAVORITES) })
                 WhatNextChip(WhatNextStrings.t("chats.filter_groups", locale), state.selectedLabelId == null && state.chatFilter == ChatFilter.GROUPS, { onFilterChange(ChatFilter.GROUPS) })
                 for (lbl in state.labels) {
@@ -352,43 +389,42 @@ fun ChatsTab(
                     }
                 } else {
                     items(visibleChats, key = { it.jid }) { chat ->
+                        val isSelected = chat.jid in selectedJids
                         ChatRowItem(
                             chat = chat,
                             labels = state.labels,
                             nameFormat = state.settings.contactNameFormat,
                             hidePreviews = state.settings.hideSensitivePreviews,
-                            onClick = { onOpenChat(chat.jid) },
-                            onLongClick = { menuChat = chat },
+                            selected = isSelected,
+                            onClick = {
+                                if (multiSelectMode) {
+                                    if (isSelected) selectedJids.remove(chat.jid) else selectedJids.add(chat.jid)
+                                } else {
+                                    onOpenChat(chat.jid)
+                                }
+                            },
+                            onLongClick = {
+                                if (multiSelectMode) {
+                                    if (isSelected) selectedJids.remove(chat.jid) else selectedJids.add(chat.jid)
+                                } else {
+                                    selectedJids.add(chat.jid)
+                                }
+                            },
                         )
                     }
                 }
             }
         }
 
-        // FAB stack: Meta AI + New Chat
-        Column(
+        // Single clean New Chat FAB (no Meta AI clutter)
+        FloatingActionButton(
+            onClick = onOpenNewChat,
+            containerColor = colors.accent,
+            contentColor = colors.onAccent,
+            shape = RoundedCornerShape(16.dp),
             modifier = Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            state.metaAiOfferedJid?.let { aiJid ->
-                SmallFloatingActionButton(
-                    onClick = { onOpenChat(aiJid) },
-                    containerColor = colors.bgPanelAlt,
-                    contentColor = colors.textPrimary,
-                    shape = RoundedCornerShape(14.dp),
-                ) {
-                    WhatNextAvatar(name = "Meta AI", seed = 0, size = 26.dp, isMetaAi = true)
-                }
-            }
-            FloatingActionButton(
-                onClick = onOpenNewChat,
-                containerColor = colors.accent,
-                contentColor = colors.onAccent,
-                shape = RoundedCornerShape(16.dp),
-            ) {
-                Icon(Icons.Filled.AddComment, contentDescription = "New chat")
-            }
+            Icon(Icons.Filled.AddComment, contentDescription = "New chat")
         }
     }
 
@@ -469,8 +505,9 @@ private fun FolderRow(icon: androidx.compose.ui.graphics.vector.ImageVector, tit
 fun ChatRowItem(
     chat: Chat,
     labels: List<ChatLabel> = emptyList(),
-    nameFormat: ContactNameFormat = ContactNameFormat.SAVED_WITH_PROFILE,
+    nameFormat: ContactNameFormat = ContactNameFormat.SAVED_NAME,
     hidePreviews: Boolean = false,
+    selected: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit = {},
 ) {
@@ -482,15 +519,16 @@ fun ChatRowItem(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .background(if (selected) colors.chipActive.copy(alpha = 0.65f) else colors.bgPanel)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(horizontal = 16.dp, vertical = 11.dp),
+            .padding(horizontal = 14.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(14.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         WhatNextAvatar(
             name = displayTitle,
             seed = chat.avatarSeed,
-            size = 49.dp,
+            size = 48.dp,
             photoB64 = chat.photoB64,
             isGroup = chat.kind == ChatKind.GROUP,
             isChannel = chat.kind == ChatKind.CHANNEL,
@@ -498,25 +536,25 @@ fun ChatRowItem(
             isOwn = chat.own,
             online = chat.online,
         )
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
                         text = if (chat.own) "$displayTitle (You)" else displayTitle,
                         color = colors.textPrimary,
-                        fontSize = 16.sp,
+                        fontSize = 15.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
-                    if (chat.verified) VerifiedBadge(size = 15.dp, isMetaAi = chat.metaAi)
+                    if (chat.verified) VerifiedBadge(size = 14.dp, isMetaAi = chat.metaAi)
                 }
                 Spacer(Modifier.width(8.dp))
                 Text(
                     text = FormatUtils.formatChatListTime(chat.timestamp),
                     color = if (chat.unreadCount > 0 && !chat.muted) colors.accent else colors.textFaint,
-                    fontSize = 12.sp,
+                    fontSize = 11.5.sp,
                 )
             }
 

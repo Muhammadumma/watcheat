@@ -58,6 +58,7 @@ class ArchiveDb(context: Context, slot: String) :
                 is_parent INTEGER NOT NULL DEFAULT 0,
                 draft TEXT NOT NULL DEFAULT '',
                 saved_contact_name TEXT,
+                device_contact_name TEXT,
                 push_name TEXT,
                 business_name TEXT,
                 custom_display_name TEXT,
@@ -96,6 +97,9 @@ class ArchiveDb(context: Context, slot: String) :
                 views_count INTEGER,
                 comment_parent_id TEXT,
                 thumbnail_b64 TEXT,
+                media_ref_json TEXT,
+                media_sha256 TEXT,
+                download_state TEXT NOT NULL DEFAULT 'NONE',
                 PRIMARY KEY (chat_jid, id)
             )
             """.trimIndent(),
@@ -164,7 +168,10 @@ class ArchiveDb(context: Context, slot: String) :
                 font_style INTEGER NOT NULL DEFAULT 0,
                 seen INTEGER NOT NULL DEFAULT 0,
                 muted INTEGER NOT NULL DEFAULT 0,
-                source_kind TEXT NOT NULL DEFAULT 'CONNECTED_WHATSAPP'
+                source_kind TEXT NOT NULL DEFAULT 'CONNECTED_WHATSAPP',
+                media_ref_json TEXT,
+                media_sha256 TEXT,
+                download_state TEXT NOT NULL DEFAULT 'NONE'
             )
             """.trimIndent(),
         )
@@ -220,6 +227,15 @@ class ArchiveDb(context: Context, slot: String) :
                 """.trimIndent(),
             )
         }
+        if (oldVersion < 4) {
+            runCatching { db.execSQL("ALTER TABLE chats ADD COLUMN device_contact_name TEXT") }
+            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN media_ref_json TEXT") }
+            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN media_sha256 TEXT") }
+            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN download_state TEXT NOT NULL DEFAULT 'NONE'") }
+            runCatching { db.execSQL("ALTER TABLE statuses ADD COLUMN media_ref_json TEXT") }
+            runCatching { db.execSQL("ALTER TABLE statuses ADD COLUMN media_sha256 TEXT") }
+            runCatching { db.execSQL("ALTER TABLE statuses ADD COLUMN download_state TEXT NOT NULL DEFAULT 'NONE'") }
+        }
     }
 
     fun runInTransaction(block: () -> Unit) {
@@ -265,6 +281,7 @@ class ArchiveDb(context: Context, slot: String) :
             put("is_parent", if (c.isParent) 1 else 0)
             put("draft", c.draft)
             put("saved_contact_name", c.savedContactName)
+            put("device_contact_name", c.deviceContactName)
             put("push_name", c.pushName)
             put("business_name", c.businessName)
             put("custom_display_name", c.customDisplayName)
@@ -285,6 +302,7 @@ class ArchiveDb(context: Context, slot: String) :
         readableDatabase.rawQuery("SELECT * FROM chats ORDER BY pinned DESC, timestamp DESC", null).use { cur ->
             val photoCol = cur.getColumnIndex("photo_b64")
             val savedNameCol = cur.getColumnIndex("saved_contact_name")
+            val deviceNameCol = cur.getColumnIndex("device_contact_name")
             val pushNameCol = cur.getColumnIndex("push_name")
             val bizNameCol = cur.getColumnIndex("business_name")
             val customNameCol = cur.getColumnIndex("custom_display_name")
@@ -324,6 +342,7 @@ class ArchiveDb(context: Context, slot: String) :
                     labelIds = labelMap[jid]?.toSet() ?: emptySet(),
                     draft = cur.getString(cur.getColumnIndexOrThrow("draft")),
                     savedContactName = if (savedNameCol >= 0 && !cur.isNull(savedNameCol)) cur.getString(savedNameCol) else null,
+                    deviceContactName = if (deviceNameCol >= 0 && !cur.isNull(deviceNameCol)) cur.getString(deviceNameCol) else null,
                     pushName = if (pushNameCol >= 0 && !cur.isNull(pushNameCol)) cur.getString(pushNameCol) else null,
                     businessName = if (bizNameCol >= 0 && !cur.isNull(bizNameCol)) cur.getString(bizNameCol) else null,
                     customDisplayName = if (customNameCol >= 0 && !cur.isNull(customNameCol)) cur.getString(customNameCol) else null,
@@ -346,6 +365,14 @@ class ArchiveDb(context: Context, slot: String) :
             writableDatabase.delete("messages", "chat_jid = ? AND starred = 0", arrayOf(jid))
         } else {
             writableDatabase.delete("messages", "chat_jid = ?", arrayOf(jid))
+        if (oldVersion < 4) {
+            runCatching { db.execSQL("ALTER TABLE chats ADD COLUMN device_contact_name TEXT") }
+            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN media_ref_json TEXT") }
+            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN media_sha256 TEXT") }
+            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN download_state TEXT NOT NULL DEFAULT 'NONE'") }
+            runCatching { db.execSQL("ALTER TABLE statuses ADD COLUMN media_ref_json TEXT") }
+            runCatching { db.execSQL("ALTER TABLE statuses ADD COLUMN media_sha256 TEXT") }
+            runCatching { db.execSQL("ALTER TABLE statuses ADD COLUMN download_state TEXT NOT NULL DEFAULT 'NONE'") }
         }
     }
 
@@ -386,6 +413,10 @@ class ArchiveDb(context: Context, slot: String) :
             put("views_count", m.viewsCount)
             put("comment_parent_id", m.commentParentId)
             put("thumbnail_b64", m.thumbnailB64)
+            put("media_ref_json", m.mediaRefJson)
+            val mc = m.content as? MessageContent.Media
+            put("media_sha256", mc?.mediaSha256)
+            put("download_state", (mc?.downloadState ?: MediaDownloadState.NONE).name)
         }
         writableDatabase.insertWithOnConflict("messages", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -394,6 +425,9 @@ class ArchiveDb(context: Context, slot: String) :
         val map = mutableMapOf<String, MutableList<Message>>()
         readableDatabase.rawQuery("SELECT * FROM messages ORDER BY timestamp ASC", null).use { cur ->
             val thumbCol = cur.getColumnIndex("thumbnail_b64")
+            val refCol = cur.getColumnIndex("media_ref_json")
+            val shaCol = cur.getColumnIndex("media_sha256")
+            val dlCol = cur.getColumnIndex("download_state")
             while (cur.moveToNext()) {
                 val chatJid = cur.getString(cur.getColumnIndexOrThrow("chat_jid"))
                 val reactions = runCatching {
@@ -431,7 +465,16 @@ class ArchiveDb(context: Context, slot: String) :
                     viewsCount = cur.getColumnIndexOrThrow("views_count").let { if (cur.isNull(it)) null else cur.getLong(it) },
                     thumbnailB64 = if (thumbCol >= 0 && !cur.isNull(thumbCol)) cur.getString(thumbCol) else null,
                     commentParentId = cur.getString(cur.getColumnIndexOrThrow("comment_parent_id")),
-                )
+                    mediaRefJson = if (refCol >= 0 && !cur.isNull(refCol)) cur.getString(refCol) else null,
+                ).let { parsed ->
+                    val mc = parsed.content as? MessageContent.Media
+                    if (mc != null) {
+                        val sha = if (shaCol >= 0 && !cur.isNull(shaCol)) cur.getString(shaCol) else null
+                        val dlRaw = if (dlCol >= 0 && !cur.isNull(dlCol)) cur.getString(dlCol) else "NONE"
+                        val dlState = runCatching { MediaDownloadState.valueOf(dlRaw) }.getOrDefault(MediaDownloadState.NONE)
+                        parsed.copy(content = mc.copy(mediaSha256 = sha ?: mc.mediaSha256, downloadState = if (mc.downloadState != MediaDownloadState.NONE) mc.downloadState else dlState))
+                    } else parsed
+                }
                 map.getOrPut(chatJid) { mutableListOf() }.add(m)
             }
         }
@@ -518,6 +561,14 @@ class ArchiveDb(context: Context, slot: String) :
             writableDatabase.insertWithOnConflict("chat_labels", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         } else {
             writableDatabase.delete("chat_labels", "chat_jid = ? AND label_id = ?", arrayOf(chatJid, labelId))
+        if (oldVersion < 4) {
+            runCatching { db.execSQL("ALTER TABLE chats ADD COLUMN device_contact_name TEXT") }
+            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN media_ref_json TEXT") }
+            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN media_sha256 TEXT") }
+            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN download_state TEXT NOT NULL DEFAULT 'NONE'") }
+            runCatching { db.execSQL("ALTER TABLE statuses ADD COLUMN media_ref_json TEXT") }
+            runCatching { db.execSQL("ALTER TABLE statuses ADD COLUMN media_sha256 TEXT") }
+            runCatching { db.execSQL("ALTER TABLE statuses ADD COLUMN download_state TEXT NOT NULL DEFAULT 'NONE'") }
         }
     }
 
@@ -562,6 +613,9 @@ class ArchiveDb(context: Context, slot: String) :
             put("seen", if (s.seen) 1 else 0)
             put("muted", if (s.muted) 1 else 0)
             put("source_kind", s.sourceKind.name)
+            put("media_ref_json", s.mediaRefJson)
+            put("media_sha256", s.mediaSha256)
+            put("download_state", s.mediaState.name)
         }
         writableDatabase.insertWithOnConflict("statuses", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -589,6 +643,9 @@ class ArchiveDb(context: Context, slot: String) :
             val srcCol = cur.getColumnIndex("source_kind")
             val mimeCol = cur.getColumnIndex("mime_type")
             val durCol = cur.getColumnIndex("duration_ms")
+            val refCol = cur.getColumnIndex("media_ref_json")
+            val shaCol = cur.getColumnIndex("media_sha256")
+            val dlCol = cur.getColumnIndex("download_state")
             while (cur.moveToNext()) {
                 out += StatusPost(
                     id = cur.getString(cur.getColumnIndexOrThrow("id")),
@@ -610,6 +667,11 @@ class ArchiveDb(context: Context, slot: String) :
                     sourceKind = if (srcCol >= 0 && !cur.isNull(srcCol)) {
                         runCatching { StatusSourceKind.valueOf(cur.getString(srcCol)) }.getOrDefault(StatusSourceKind.CONNECTED_WHATSAPP)
                     } else StatusSourceKind.CONNECTED_WHATSAPP,
+                    mediaRefJson = if (refCol >= 0 && !cur.isNull(refCol)) cur.getString(refCol) else null,
+                    mediaSha256 = if (shaCol >= 0 && !cur.isNull(shaCol)) cur.getString(shaCol) else null,
+                    mediaState = if (dlCol >= 0 && !cur.isNull(dlCol)) {
+                        runCatching { MediaDownloadState.valueOf(cur.getString(dlCol)) }.getOrDefault(MediaDownloadState.NONE)
+                    } else MediaDownloadState.NONE,
                 )
             }
         }
@@ -765,6 +827,8 @@ class ArchiveDb(context: Context, slot: String) :
             .put("vn", c.videoNote)
             .put("sa", c.stickerAnimated)
             .put("sl", c.stickerLottie)
+            .put("ds", c.downloadState.name)
+            .put("sha", c.mediaSha256 ?: JSONObject.NULL)
             .toString()
         is MessageContent.Notice -> JSONObject().put("t", "Notice").put("nk", c.noticeKind.name).toString()
         is MessageContent.Other -> JSONObject().put("t", "Other").put("l", c.label).toString()
@@ -888,16 +952,26 @@ class ArchiveDb(context: Context, slot: String) :
                 videoNote = o.optBoolean("vn"),
                 stickerAnimated = o.optBoolean("sa"),
                 stickerLottie = o.optBoolean("sl"),
+                downloadState = runCatching { MediaDownloadState.valueOf(o.optString("ds", "NONE")) }.getOrDefault(MediaDownloadState.NONE),
+                mediaSha256 = if (o.isNull("sha")) null else o.optString("sha").ifBlank { null },
             )
             "Notice" -> MessageContent.Notice(runCatching { NoticeKind.valueOf(o.optString("nk", "ENCRYPTION")) }.getOrDefault(NoticeKind.ENCRYPTION))
             "Other" -> MessageContent.Other(o.optString("l"))
             "Unsupported" -> MessageContent.Unsupported(o.optString("l"))
             "Unavailable" -> MessageContent.Unavailable
             else -> MessageContent.Text
+        if (oldVersion < 4) {
+            runCatching { db.execSQL("ALTER TABLE chats ADD COLUMN device_contact_name TEXT") }
+            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN media_ref_json TEXT") }
+            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN media_sha256 TEXT") }
+            runCatching { db.execSQL("ALTER TABLE messages ADD COLUMN download_state TEXT NOT NULL DEFAULT 'NONE'") }
+            runCatching { db.execSQL("ALTER TABLE statuses ADD COLUMN media_ref_json TEXT") }
+            runCatching { db.execSQL("ALTER TABLE statuses ADD COLUMN media_sha256 TEXT") }
+            runCatching { db.execSQL("ALTER TABLE statuses ADD COLUMN download_state TEXT NOT NULL DEFAULT 'NONE'") }
         }
     }.getOrDefault(MessageContent.Text)
 
     companion object {
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 4
     }
 }

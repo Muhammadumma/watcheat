@@ -38,6 +38,7 @@ enum class StatusSourceKind(val label: String) {
     USER_SELECTED("Selected by you"),
     LOCALLY_SAVED("Saved locally"),
 }
+enum class MediaDownloadState { NONE, DOWNLOADING, CACHED, PREVIEW_ONLY, FAILED }
 enum class ChatFilter { ALL, UNREAD, FAVORITES, GROUPS }
 enum class SearchFilter { ALL, PHOTOS, VIDEOS, LINKS, GIFS, AUDIO, DOCUMENTS, POLLS }
 enum class ConnectPhase { LOADING, QR, PHONE, PASSKEY, SYNCING, FAILED }
@@ -173,6 +174,9 @@ sealed interface MessageContent {
         val stickerAnimated: Boolean = false,
         val stickerLottie: Boolean = false,
         val waveform: List<Float> = emptyList(),
+        val downloadState: MediaDownloadState = MediaDownloadState.NONE,
+        val mediaError: String? = null,
+        val mediaSha256: String? = null,
     ) : MessageContent
 
     data class Other(val label: String) : MessageContent
@@ -208,6 +212,7 @@ data class Chat(
     val online: Boolean = false,
     val lastSeen: Long? = null,
     val savedContactName: String? = null,
+    val deviceContactName: String? = null,
     val pushName: String? = null,
     val businessName: String? = null,
     val customDisplayName: String? = null,
@@ -254,6 +259,7 @@ data class Message(
     val mentions: List<String> = emptyList(),
     val thumbnailB64: String? = null,
     val commentParentId: String? = null,
+    val mediaRefJson: String? = null,
     val labelIds: Set<String> = emptySet(),
 )
 
@@ -272,6 +278,10 @@ data class StatusPost(
     val mimeType: String? = null,
     val durationMs: Long = 0L,
     val mediaLoading: Boolean = false,
+    val mediaState: MediaDownloadState = MediaDownloadState.NONE,
+    val mediaError: String? = null,
+    val mediaRefJson: String? = null,
+    val mediaSha256: String? = null,
     val sourceKind: StatusSourceKind = StatusSourceKind.CONNECTED_WHATSAPP,
     val thumbnailB64: String? = null,
     val backgroundArgb: Long? = null,
@@ -535,6 +545,13 @@ data class AppSettings(
     val notificationsEnabled: Boolean = true,
     val notificationSound: Boolean = true,
     val messagePreview: Boolean = true,
+    val notifMessages: Boolean = true,
+    val notifMedia: Boolean = true,
+    val notifStatus: Boolean = true,
+    val notifExports: Boolean = true,
+    val notifApp: Boolean = true,
+    val autoDownloadMedia: Boolean = true,
+    val mediaRetentionDays: Int = 0, // 0 = keep forever
     val msgNotif: NotificationPrefs = NotificationPrefs(),
     val groupNotif: NotificationPrefs = NotificationPrefs(),
     val callNotif: NotificationPrefs = NotificationPrefs(tone = "WhatsApp Ring"),
@@ -558,7 +575,7 @@ data class AppSettings(
     val readReceipts: Boolean = true,
     val typingIndicators: Boolean = true,
     val broadcastOwnPresence: Boolean = true,
-    val contactNameFormat: ContactNameFormat = ContactNameFormat.SAVED_WITH_PROFILE,
+    val contactNameFormat: ContactNameFormat = ContactNameFormat.SAVED_NAME,
     val hideSensitivePreviews: Boolean = false,
     val biometricLockEnabled: Boolean = false,
     val autoLockTimeoutSecs: Int = 0,

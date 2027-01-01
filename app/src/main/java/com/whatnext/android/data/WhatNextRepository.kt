@@ -3,7 +3,10 @@ package com.whatnext.android.data
 import android.content.Context
 import android.util.Base64
 import com.whatnext.android.bridge.NativeBridge
+import com.whatnext.android.contacts.ContactNameResolver
+import com.whatnext.android.contacts.DeviceContactsLookup
 import com.whatnext.android.model.*
+import com.whatnext.android.notifications.PLifeNotificationManager
 import com.whatnext.android.service.WhatsAppKeepAliveService
 import com.whatnext.android.util.FormatUtils
 import com.whatnext.android.util.RichTextParser
@@ -31,12 +34,63 @@ class WhatNextRepository(private val context: Context) {
     private var syncKeepAliveJob: Job? = null
     private val requestedAvatars = mutableSetOf<String>()
     private val mediaRefsByMessage = ConcurrentHashMap<Pair<String, String>, JSONObject>()
+    private val activeStatusFetchJobs = ConcurrentHashMap<String, Job>()
+    private val _pendingOpenChatJid = MutableStateFlow<String?>(null)
+    val pendingOpenChatJid: StateFlow<String?> = _pendingOpenChatJid.asStateFlow()
+    private val _pendingOpenTab = MutableStateFlow<MainTab?>(null)
+    val pendingOpenTab: StateFlow<MainTab?> = _pendingOpenTab.asStateFlow()
     @Volatile
     private var activeOpenChatJid: String? = null
     @Volatile
     private var lastSyncActivityMs: Long = 0L
     @Volatile
     private var offlineSyncDone: Boolean = false
+
+    fun requestOpenChatFromNotification(chatJid: String) {
+        if (chatJid.isNotBlank()) _pendingOpenChatJid.value = chatJid
+    }
+
+    fun consumePendingOpenChat(): String? {
+        val v = _pendingOpenChatJid.value
+        _pendingOpenChatJid.value = null
+        return v
+    }
+
+    fun requestOpenTabFromNotification(tab: MainTab) {
+        _pendingOpenTab.value = tab
+    }
+
+    fun consumePendingOpenTab(): MainTab? {
+        val v = _pendingOpenTab.value
+        _pendingOpenTab.value = null
+        return v
+    }
+
+    fun syncDeviceContacts() {
+        if (!DeviceContactsLookup.hasPermission(context)) return
+        scope.launch {
+            val map = DeviceContactsLookup.loadNormalizedContactsMap(context)
+            if (map.isEmpty()) return@launch
+            val dirty = mutableListOf<Chat>()
+            _state.update { st ->
+                val next = st.chats.map { c ->
+                    if (c.kind != ChatKind.DM || c.metaAi) c
+                    else {
+                        val found = DeviceContactsLookup.lookupNameForJidOrPhone(map, c.jid, c.phoneNumber)
+                        if (found != null && found != c.deviceContactName) {
+                            val updated = c.copy(deviceContactName = found)
+                            dirty += updated
+                            updated
+                        } else c
+                    }
+                }
+                st.copy(chats = next)
+            }
+            if (!_state.value.isDemo && dirty.isNotEmpty()) {
+                runCatching { archiveDb.runInTransaction { dirty.forEach { archiveDb.upsertChat(it) } } }
+            }
+        }
+    }
 
     private fun maybeRequestAvatar(jid: String) {
         if (_state.value.isDemo || sessionId == 0L || jid.isBlank()) return
@@ -113,7 +167,34 @@ class WhatNextRepository(private val context: Context) {
     fun requestMediaDownload(chatJid: String, msg: Message) {
         if (_state.value.isDemo || sessionId == 0L) return
         val media = msg.content as? MessageContent.Media ?: return
+        // Check durable local storage first so cached media opens immediately offline
+        val existingPath = MediaPersistenceManager.verifyPath(media.localPath)
+            ?: MediaPersistenceManager.findCachedMedia(context, chatJid, msg.id)?.absolutePath
+        if (existingPath != null) {
+            _state.update { st ->
+                val list = st.messagesByChat[chatJid].orEmpty().map { m ->
+                    if (m.id == msg.id && m.content is MessageContent.Media) {
+                        m.copy(content = m.content.copy(localPath = existingPath, downloadState = MediaDownloadState.CACHED, mediaError = null))
+                    } else m
+                }
+                st.copy(messagesByChat = st.messagesByChat + (chatJid to list))
+            }
+            return
+        }
+        if (msg.viewOnce) {
+            showToast("View once media is protected by WhatsApp and cannot be downloaded on linked devices.")
+            return
+        }
+        _state.update { st ->
+            val list = st.messagesByChat[chatJid].orEmpty().map { m ->
+                if (m.id == msg.id && m.content is MessageContent.Media) {
+                    m.copy(content = m.content.copy(downloadState = MediaDownloadState.DOWNLOADING, mediaError = null))
+                } else m
+            }
+            st.copy(messagesByChat = st.messagesByChat + (chatJid to list))
+        }
         val refs = mediaRefsByMessage[chatJid to msg.id]
+            ?: msg.mediaRefJson?.let { runCatching { JSONObject(it) }.getOrNull() }
         when (media.mediaKind) {
             MediaKind.PHOTO -> {
                 val cmd = JSONObject()
@@ -282,11 +363,41 @@ class WhatNextRepository(private val context: Context) {
         val hasChatPin = settingsStore.getChatLockCode() != null
         val savedLiveSession = hasSavedWhatsappSession(activeSlot)
         val cachedChats = runCatching { archiveDb.loadChats() }.getOrDefault(emptyList())
-        val cachedMsgs = runCatching { archiveDb.loadAllMessages() }.getOrDefault(emptyMap())
+        val cachedMsgsRaw = runCatching { archiveDb.loadAllMessages() }.getOrDefault(emptyMap())
         val cachedCalls = runCatching { archiveDb.loadCalls() }.getOrDefault(emptyList())
         val cachedLabels = runCatching { archiveDb.loadLabels() }.getOrDefault(emptyList())
         val cachedQuickReplies = runCatching { archiveDb.loadQuickReplies() }.getOrDefault(emptyList())
-        val cachedStatuses = runCatching { archiveDb.loadStatuses() }.getOrDefault(emptyList())
+        val cachedStatusesRaw = runCatching { archiveDb.loadStatuses() }.getOrDefault(emptyList())
+
+        // Verify persisted local media paths & reload persisted media download refs
+        val cachedMsgs = cachedMsgsRaw.mapValues { (chatJid, list) ->
+            list.map { m ->
+                m.mediaRefJson?.let { raw ->
+                    runCatching { JSONObject(raw) }.getOrNull()?.let { mediaRefsByMessage[chatJid to m.id] = it }
+                }
+                val mc = m.content as? MessageContent.Media
+                if (mc != null) {
+                    val verified = MediaPersistenceManager.verifyPath(mc.localPath)
+                        ?: MediaPersistenceManager.findCachedMedia(context, chatJid, m.id)?.absolutePath
+                    if (verified != null) m.copy(content = mc.copy(localPath = verified, downloadState = MediaDownloadState.CACHED))
+                    else if (mc.localPath != null) m.copy(content = mc.copy(localPath = null, downloadState = MediaDownloadState.NONE))
+                    else m
+                } else m
+            }
+        }
+        val cachedStatuses = cachedStatusesRaw.map { st ->
+            st.mediaRefJson?.let { raw ->
+                runCatching { JSONObject(raw) }.getOrNull()?.let { mediaRefsByMessage[STATUS_BROADCAST_JID to st.id] = it }
+            }
+            val verified = MediaPersistenceManager.verifyPath(st.localPath)
+                ?: MediaPersistenceManager.findCachedMedia(context, STATUS_BROADCAST_JID, st.id)?.absolutePath
+            when {
+                verified != null -> st.copy(localPath = verified, mediaState = MediaDownloadState.CACHED, mediaLoading = false)
+                !st.thumbnailB64.isNullOrBlank() -> st.copy(localPath = null, mediaState = MediaDownloadState.PREVIEW_ONLY, mediaLoading = false)
+                else -> st.copy(localPath = null, mediaLoading = false)
+            }
+        }
+        PLifeNotificationManager.ensureChannels(context)
         val initial = when {
             regAccount != null && !savedLiveSession -> {
                 val (phone, name, about) = regAccount
@@ -360,6 +471,7 @@ class WhatNextRepository(private val context: Context) {
         }
         _state = MutableStateFlow(initial)
         state = _state.asStateFlow()
+        syncDeviceContacts()
     }
 
     fun switchToLiveWhatsappConnect() {
@@ -824,6 +936,7 @@ class WhatNextRepository(private val context: Context) {
         _state.update { st ->
             st.copy(chats = st.chats.map { if (it.jid == chatJid) it.copy(unreadCount = 0, mentionCount = 0) else it })
         }
+        PLifeNotificationManager.cancelChatNotification(context, chatJid)
         sendCommand(JSONObject().put("type", "MarkChatRead").put("chat_jid", chatJid))
     }
 
@@ -899,6 +1012,27 @@ class WhatNextRepository(private val context: Context) {
     ) {
         val id = FormatUtils.mintMessageId()
         val now = System.currentTimeMillis() / 1000L
+        val ext = fileName?.substringAfterLast('.', "")?.ifBlank { null }
+            ?: when {
+                mime.startsWith("image/webp") -> "webp"
+                mime.startsWith("image/") -> "jpg"
+                mime.startsWith("video/") -> "mp4"
+                mime.startsWith("audio/ogg") -> "ogg"
+                mime.startsWith("audio/mp4") || mime.startsWith("audio/m4a") -> "m4a"
+                mime.startsWith("audio/") -> "mp3"
+                else -> "bin"
+            }
+        val persisted = if (bytes.isNotEmpty() && !viewOnce) {
+            MediaPersistenceManager.saveBytesPersistently(
+                context,
+                MediaPersistenceManager.Category.OUTGOING,
+                chatJid,
+                id,
+                ext,
+                bytes,
+            )
+        } else null
+        val savedPath = persisted?.file?.absolutePath ?: localPath
         val msg = Message(
             id = id,
             chatJid = chatJid,
@@ -912,8 +1046,10 @@ class WhatNextRepository(private val context: Context) {
                 caption = caption,
                 seconds = seconds,
                 sizeBytes = bytes.size.toLong(),
-                localPath = localPath,
+                localPath = savedPath,
                 fileName = fileName,
+                downloadState = if (savedPath != null) MediaDownloadState.CACHED else MediaDownloadState.NONE,
+                mediaSha256 = persisted?.sha256,
             ),
         )
         appendMessage(msg)
@@ -1471,30 +1607,104 @@ class WhatNextRepository(private val context: Context) {
         showToast("Uploading status to WhatsApp…")
     }
 
-    fun requestStatusMedia(status: StatusPost) {
-        if (_state.value.isDemo || sessionId == 0L || status.sourceKind != StatusSourceKind.CONNECTED_WHATSAPP) return
-        if (!status.isPhoto && !status.isVideo) return
-        if (!status.localPath.isNullOrBlank() && File(status.localPath).exists()) return
+    fun cancelStatusMediaRequest(statusId: String) {
+        activeStatusFetchJobs.remove(statusId)?.cancel()
         _state.update { st ->
-            st.copy(statuses = st.statuses.map { if (it.id == status.id) it.copy(mediaLoading = true) else it })
+            st.copy(statuses = st.statuses.map { s ->
+                if (s.id == statusId && s.mediaLoading) {
+                    s.copy(
+                        mediaLoading = false,
+                        mediaState = if (!s.thumbnailB64.isNullOrBlank()) MediaDownloadState.PREVIEW_ONLY else MediaDownloadState.NONE,
+                    )
+                } else s
+            })
         }
+    }
+
+    fun requestStatusMedia(status: StatusPost, isRetry: Boolean = false) {
+        if (!status.isPhoto && !status.isVideo) return
+        // 1. Check durable local copy FIRST — open instantly with zero network traffic!
+        val cachedPath = MediaPersistenceManager.verifyPath(status.localPath)
+            ?: MediaPersistenceManager.findCachedMedia(context, STATUS_BROADCAST_JID, status.id)?.absolutePath
+        if (cachedPath != null) {
+            activeStatusFetchJobs.remove(status.id)?.cancel()
+            var updated: StatusPost? = null
+            _state.update { st ->
+                st.copy(statuses = st.statuses.map {
+                    if (it.id == status.id) it.copy(
+                        localPath = cachedPath,
+                        mediaLoading = false,
+                        mediaState = MediaDownloadState.CACHED,
+                        mediaError = null,
+                    ).also { u -> updated = u } else it
+                })
+            }
+            updated?.let { if (!_state.value.isDemo) runCatching { archiveDb.upsertStatus(it) } }
+            return
+        }
+        if (_state.value.isDemo || sessionId == 0L || status.sourceKind != StatusSourceKind.CONNECTED_WHATSAPP) {
+            _state.update { st ->
+                st.copy(statuses = st.statuses.map {
+                    if (it.id == status.id) it.copy(
+                        mediaLoading = false,
+                        mediaState = if (!it.thumbnailB64.isNullOrBlank()) MediaDownloadState.PREVIEW_ONLY else MediaDownloadState.FAILED,
+                        mediaError = if (sessionId == 0L) "Not connected to WhatsApp" else null,
+                    ) else it
+                })
+            }
+            return
+        }
+        // 2. Deduplicate in-flight requests
+        if (!isRetry && activeStatusFetchJobs[status.id]?.isActive == true) return
+
+        _state.update { st ->
+            st.copy(statuses = st.statuses.map {
+                if (it.id == status.id) it.copy(mediaLoading = true, mediaState = MediaDownloadState.DOWNLOADING, mediaError = null) else it
+            })
+        }
+
         val refs = mediaRefsByMessage[STATUS_BROADCAST_JID to status.id]
-        if (status.isVideo) {
-            val cmd = JSONObject()
+            ?: status.mediaRefJson?.let { runCatching { JSONObject(it) }.getOrNull() }
+        val cmd = if (status.isVideo) {
+            JSONObject()
                 .put("type", "FetchVideo")
                 .put("chat_jid", STATUS_BROADCAST_JID)
                 .put("message_id", status.id)
                 .put("view_once", false)
-            refs?.optJSONObject("video_ref")?.let { cmd.put("video_ref", it) }
-            sendCommand(cmd)
+                .also { obj -> refs?.optJSONObject("video_ref")?.let { obj.put("video_ref", it) } }
         } else {
-            val cmd = JSONObject()
+            JSONObject()
                 .put("type", "FetchPhoto")
                 .put("chat_jid", STATUS_BROADCAST_JID)
                 .put("message_id", status.id)
-            refs?.optJSONObject("photo_ref")?.let { cmd.put("photo_ref", it) }
-            sendCommand(cmd)
+                .also { obj -> refs?.optJSONObject("photo_ref")?.let { obj.put("photo_ref", it) } }
         }
+        sendCommand(cmd)
+
+        // 3. Reasonable watchdog timeout (12s) with 1 automatic retry, then honest fallback to preview/retry.
+        activeStatusFetchJobs.remove(status.id)?.cancel()
+        val job = scope.launch {
+            delay(12_000L)
+            val current = _state.value.statuses.firstOrNull { it.id == status.id } ?: return@launch
+            if (!current.mediaLoading || MediaPersistenceManager.verifyPath(current.localPath) != null) return@launch
+            if (!isRetry) {
+                requestStatusMedia(current, isRetry = true)
+            } else {
+                val nextState = if (!current.thumbnailB64.isNullOrBlank()) MediaDownloadState.PREVIEW_ONLY else MediaDownloadState.FAILED
+                val errMsg = if (!current.thumbnailB64.isNullOrBlank()) {
+                    "Full quality timed out — showing preview."
+                } else {
+                    "Status media could not be loaded right now."
+                }
+                _state.update { st ->
+                    st.copy(statuses = st.statuses.map {
+                        if (it.id == status.id) it.copy(mediaLoading = false, mediaState = nextState, mediaError = errMsg) else it
+                    })
+                }
+                activeStatusFetchJobs.remove(status.id)
+            }
+        }
+        activeStatusFetchJobs[status.id] = job
     }
 
     fun markStatusSeen(statusId: String) {
@@ -1906,27 +2116,8 @@ class WhatNextRepository(private val context: Context) {
 
     fun dismissUpdateState() = _state.update { it.copy(updateState = UpdateCheckState.IDLE) }
 
-    fun computeStorageBreakdown(): Map<String, Long> {
-        val msgs = _state.value.messagesByChat.values.flatten()
-        var photos = 0L; var videos = 0L; var docs = 0L; var voice = 0L
-        msgs.forEach { m ->
-            val c = m.content as? MessageContent.Media ?: return@forEach
-            val sz = c.sizeBytes.takeIf { it > 0 } ?: 180_000L
-            when (c.mediaKind) {
-                MediaKind.PHOTO, MediaKind.STICKER -> photos += sz
-                MediaKind.VIDEO -> videos += sz
-                MediaKind.DOCUMENT -> docs += sz
-                MediaKind.VOICE, MediaKind.AUDIO -> voice += sz
-            }
-        }
-        return mapOf(
-            "Photos" to photos,
-            "Videos" to videos,
-            "Documents" to docs,
-            "Voice & Audio" to voice,
-            "Cache" to calculateCacheBytes(),
-        )
-    }
+    fun computeStorageBreakdown(): Map<String, Long> =
+        MediaPersistenceManager.storageBreakdown(context)
 
     // ------------------------------------------------------------------
     // Internal helpers & BridgeEvent dispatcher
@@ -1960,6 +2151,7 @@ class WhatNextRepository(private val context: Context) {
             nowMs = System.currentTimeMillis(),
             mediaCacheDir = File(context.cacheDir, "media"),
             isDemo = current.isDemo,
+            appContext = context,
         )
 
         // Record any captured media refs for on-demand downloads.
@@ -2052,6 +2244,33 @@ class WhatNextRepository(private val context: Context) {
         result.followUpCommands.forEach { cmd ->
             sendCommand(cmd)
         }
+        result.resolvedStatusIds.forEach { sid ->
+            activeStatusFetchJobs.remove(sid)?.cancel()
+        }
+        if (!current.isDemo && result.newIncomingMessages.isNotEmpty()) {
+            val stNext = result.nextState
+            result.newIncomingMessages.forEach { msg ->
+                val chat = stNext.chats.firstOrNull { it.jid == msg.chatJid } ?: return@forEach
+                val resolvedChat = ContactNameResolver.resolve(chat, stNext.settings.contactNameFormat).primary
+                val resolvedSender = if (chat.kind == ChatKind.GROUP) {
+                    ContactNameResolver.resolveForJid(stNext.chats, msg.senderJid ?: msg.chatJid, stNext.settings.contactNameFormat, msg.sender)
+                } else resolvedChat
+                PLifeNotificationManager.notifyIncomingMessage(context, chat, msg, resolvedChat, resolvedSender, stNext.settings)
+            }
+        }
+        result.mediaNotifications.forEach { (title, text, jid) ->
+            PLifeNotificationManager.notifyMediaEvent(context, result.nextState.settings, title, text, jid)
+        }
+        if (current.connectionBanner != result.nextState.connectionBanner) {
+            when (result.nextState.connectionBanner) {
+                ConnectionBannerState.OFFLINE ->
+                    PLifeNotificationManager.notifyAppEvent(context, result.nextState.settings, 9001, "P Life", "Connection lost — offline messages remain available.")
+                ConnectionBannerState.ONLINE -> if (current.connectionBanner == ConnectionBannerState.OFFLINE || current.connectionBanner == ConnectionBannerState.RECONNECTING) {
+                    PLifeNotificationManager.notifyAppEvent(context, result.nextState.settings, 9001, "P Life", "Connected to WhatsApp")
+                }
+                else -> {}
+            }
+        }
         result.toasts.lastOrNull()?.let { showToast(it) }
     }
 
@@ -2082,6 +2301,9 @@ class WhatNextRepository(private val context: Context) {
         val avatarRequests: Set<String> = emptySet(),
         val resetAvatarRequests: Set<String> = emptySet(),
         val followUpCommands: List<JSONObject> = emptyList(),
+        val resolvedStatusIds: Set<String> = emptySet(),
+        val newIncomingMessages: List<Message> = emptyList(),
+        val mediaNotifications: List<Triple<String, String, String?>> = emptyList(),
         val bugs: List<BatchBug> = emptyList(),
         val toasts: List<String> = emptyList(),
     ) {
@@ -2135,6 +2357,7 @@ class WhatNextRepository(private val context: Context) {
             nowMs: Long = System.currentTimeMillis(),
             mediaCacheDir: File? = null,
             isDemo: Boolean = false,
+            appContext: Context? = null,
         ): BatchResult {
             var st = initial
             val chatsByJid = LinkedHashMap<String, Chat>(initial.chats.size + 16)
@@ -2197,6 +2420,9 @@ class WhatNextRepository(private val context: Context) {
             val avatarRequests = LinkedHashSet<String>()
             val resetAvatarRequests = LinkedHashSet<String>()
             val followUpCommands = ArrayList<JSONObject>()
+            val resolvedStatusIds = LinkedHashSet<String>()
+            val newIncomingMessages = ArrayList<Message>()
+            val mediaNotifications = ArrayList<Triple<String, String, String?>>()
             val bugs = ArrayList<BatchBug>()
             val toasts = ArrayList<String>()
 
@@ -2225,14 +2451,18 @@ class WhatNextRepository(private val context: Context) {
                 return if (user.all { it.isDigit() } && user.isNotEmpty()) "+$user" else user
             }
 
-            fun upsertMediaLocalPath(chatJid: String, msgId: String, localPath: String, mimeType: String? = null) {
+            fun upsertMediaLocalPath(chatJid: String, msgId: String, localPath: String, mimeType: String? = null, sha256: String? = null) {
                 if (chatJid == STATUS_BROADCAST_JID) {
+                    resolvedStatusIds += msgId
                     val sIdx = statusesList.indexOfFirst { it.id == msgId }
                     if (sIdx >= 0) {
                         val updated = statusesList[sIdx].copy(
                             localPath = localPath,
                             mimeType = mimeType ?: statusesList[sIdx].mimeType,
                             mediaLoading = false,
+                            mediaState = MediaDownloadState.CACHED,
+                            mediaError = null,
+                            mediaSha256 = sha256 ?: statusesList[sIdx].mediaSha256,
                         )
                         statusesList[sIdx] = updated
                         dirtyStatuses += updated
@@ -2245,10 +2475,48 @@ class WhatNextRepository(private val context: Context) {
                 if (idx >= 0) {
                     val m = list[idx]
                     val mc = m.content as? MessageContent.Media ?: return
-                    val updated = m.copy(content = mc.copy(localPath = localPath))
+                    val updated = m.copy(
+                        content = mc.copy(
+                            localPath = localPath,
+                            downloadState = MediaDownloadState.CACHED,
+                            mediaError = null,
+                            mediaSha256 = sha256 ?: mc.mediaSha256,
+                        ),
+                    )
                     list[idx] = updated
                     dirtyMsgChats.add(chatJid)
                     dirtyMessages.add(updated)
+                }
+            }
+
+            fun markMediaFailed(chatJid: String, msgId: String, errorMsg: String) {
+                if (chatJid == STATUS_BROADCAST_JID) {
+                    resolvedStatusIds += msgId
+                    val sIdx = statusesList.indexOfFirst { it.id == msgId }
+                    if (sIdx >= 0) {
+                        val cur = statusesList[sIdx]
+                        val nextState = if (!cur.thumbnailB64.isNullOrBlank()) MediaDownloadState.PREVIEW_ONLY else MediaDownloadState.FAILED
+                        val updated = cur.copy(
+                            mediaLoading = false,
+                            mediaState = nextState,
+                            mediaError = errorMsg.ifBlank { "Status media unavailable" },
+                        )
+                        statusesList[sIdx] = updated
+                        dirtyStatuses += updated
+                        statusesChanged = true
+                    }
+                    return
+                }
+                val list = getMsgs(chatJid)
+                val idx = list.indexOfFirst { it.id == msgId }
+                if (idx >= 0) {
+                    val m = list[idx]
+                    val mc = m.content as? MessageContent.Media ?: return
+                    val updated = m.copy(content = mc.copy(downloadState = MediaDownloadState.FAILED, mediaError = errorMsg.ifBlank { "Download failed" }))
+                    list[idx] = updated
+                    dirtyMsgChats.add(chatJid)
+                    dirtyMessages.add(updated)
+                    mediaNotifications += Triple("Media download failed", errorMsg.ifBlank { "Could not download attachment" }, chatJid)
                 }
             }
 
@@ -2555,6 +2823,7 @@ class WhatNextRepository(private val context: Context) {
                                 if (refObj.length() > 0) {
                                     mediaRefs[msg.chatJid to msg.id] = refObj
                                 }
+                                val refJsonStr = if (refObj.length() > 0) refObj.toString() else null
                                 val list = getMsgs(msg.chatJid)
                                 val idx = list.indexOfFirst { it.id == msg.id }
                                 val isExisting = idx >= 0
@@ -2563,16 +2832,17 @@ class WhatNextRepository(private val context: Context) {
                                     val oldMedia = old.content as? MessageContent.Media
                                     val newMedia = msg.content as? MessageContent.Media
                                     val content = if (newMedia != null && newMedia.localPath == null && oldMedia?.localPath != null) {
-                                        newMedia.copy(localPath = oldMedia.localPath)
+                                        newMedia.copy(localPath = oldMedia.localPath, downloadState = oldMedia.downloadState, mediaSha256 = oldMedia.mediaSha256)
                                     } else msg.content
                                     msg.copy(
                                         content = content,
                                         thumbnailB64 = msg.thumbnailB64 ?: old.thumbnailB64,
+                                        mediaRefJson = refJsonStr ?: old.mediaRefJson,
                                         starred = msg.starred || old.starred,
                                         pinned = msg.pinned || old.pinned,
                                         kept = msg.kept || old.kept,
                                     )
-                                } else msg
+                                } else msg.copy(mediaRefJson = refJsonStr)
                                 if (isExisting) list[idx] = mergedMsg else list += mergedMsg
                                 dirtyMsgChats.add(msg.chatJid)
                                 dirtyMessages += mergedMsg
@@ -2581,6 +2851,9 @@ class WhatNextRepository(private val context: Context) {
                                 val existingChat = chatsByJid[msg.chatJid]
                                 val preview = RichTextParser.flattenPreview(mergedMsg.body)
                                 val shouldIncUnread = !fromHistory && !mergedMsg.fromMe && !isExisting && activeOpenChatJid != mergedMsg.chatJid
+                                if (shouldIncUnread) {
+                                    newIncomingMessages += mergedMsg
+                                }
                                 val updatedChat = if (existingChat != null) {
                                     val newerOrEqual = mergedMsg.timestamp >= existingChat.timestamp
                                     existingChat.copy(
@@ -2704,23 +2977,97 @@ class WhatNextRepository(private val context: Context) {
                                 updateChatLocal(jid, persist = true) { it.copy(photoB64 = photo) }
                             }
                         }
-                        "PhotoBytes" -> saveMediaBytes(mediaCacheDir, ev.optString("chat_jid"), ev.optString("message_id"), "jpg", ev.optString("bytes"))?.let {
-                            upsertMediaLocalPath(ev.optString("chat_jid"), ev.optString("message_id"), it, "image/jpeg")
+                        "PhotoBytes" -> {
+                            val cj = ev.optString("chat_jid")
+                            val mid = ev.optString("message_id")
+                            val b64 = ev.optString("bytes")
+                            val persisted = if (appContext != null && b64.isNotBlank()) {
+                                runCatching {
+                                    val bytes = Base64.decode(b64, Base64.DEFAULT)
+                                    val cat = MediaPersistenceManager.categoryForMimeOrExt("image/jpeg", "jpg", cj == STATUS_BROADCAST_JID)
+                                    MediaPersistenceManager.saveBytesPersistently(appContext, cat, cj, mid, "jpg", bytes)
+                                }.getOrNull()
+                            } else null
+                            val path = persisted?.file?.absolutePath ?: saveMediaBytes(mediaCacheDir, cj, mid, "jpg", b64)
+                            if (path != null) upsertMediaLocalPath(cj, mid, path, "image/jpeg", persisted?.sha256)
                         }
-                        "VoiceBytes" -> saveMediaBytes(mediaCacheDir, ev.optString("chat_jid"), ev.optString("message_id"), "ogg", ev.optString("bytes"))?.let {
-                            upsertMediaLocalPath(ev.optString("chat_jid"), ev.optString("message_id"), it, "audio/ogg")
+                        "VoiceBytes" -> {
+                            val cj = ev.optString("chat_jid")
+                            val mid = ev.optString("message_id")
+                            val b64 = ev.optString("bytes")
+                            val persisted = if (appContext != null && b64.isNotBlank()) {
+                                runCatching {
+                                    val bytes = Base64.decode(b64, Base64.DEFAULT)
+                                    MediaPersistenceManager.saveBytesPersistently(appContext, MediaPersistenceManager.Category.VOICE, cj, mid, "ogg", bytes)
+                                }.getOrNull()
+                            } else null
+                            val path = persisted?.file?.absolutePath ?: saveMediaBytes(mediaCacheDir, cj, mid, "ogg", b64)
+                            if (path != null) upsertMediaLocalPath(cj, mid, path, "audio/ogg", persisted?.sha256)
                         }
-                        "VideoBytes" -> saveMediaBytes(mediaCacheDir, ev.optString("chat_jid"), ev.optString("message_id"), "mp4", ev.optString("bytes"))?.let {
-                            upsertMediaLocalPath(ev.optString("chat_jid"), ev.optString("message_id"), it, "video/mp4")
+                        "VideoBytes" -> {
+                            val cj = ev.optString("chat_jid")
+                            val mid = ev.optString("message_id")
+                            val b64 = ev.optString("bytes")
+                            val persisted = if (appContext != null && b64.isNotBlank()) {
+                                runCatching {
+                                    val bytes = Base64.decode(b64, Base64.DEFAULT)
+                                    val cat = MediaPersistenceManager.categoryForMimeOrExt("video/mp4", "mp4", cj == STATUS_BROADCAST_JID)
+                                    MediaPersistenceManager.saveBytesPersistently(appContext, cat, cj, mid, "mp4", bytes)
+                                }.getOrNull()
+                            } else null
+                            val path = persisted?.file?.absolutePath ?: saveMediaBytes(mediaCacheDir, cj, mid, "mp4", b64)
+                            if (path != null) upsertMediaLocalPath(cj, mid, path, "video/mp4", persisted?.sha256)
                         }
-                        "StickerBytes" -> saveMediaBytes(mediaCacheDir, ev.optString("chat_jid"), ev.optString("message_id"), "webp", ev.optString("bytes"))?.let {
-                            upsertMediaLocalPath(ev.optString("chat_jid"), ev.optString("message_id"), it, "image/webp")
+                        "StickerBytes" -> {
+                            val cj = ev.optString("chat_jid")
+                            val mid = ev.optString("message_id")
+                            val b64 = ev.optString("bytes")
+                            val persisted = if (appContext != null && b64.isNotBlank()) {
+                                runCatching {
+                                    val bytes = Base64.decode(b64, Base64.DEFAULT)
+                                    MediaPersistenceManager.saveBytesPersistently(appContext, MediaPersistenceManager.Category.STICKERS, cj, mid, "webp", bytes)
+                                }.getOrNull()
+                            } else null
+                            val path = persisted?.file?.absolutePath ?: saveMediaBytes(mediaCacheDir, cj, mid, "webp", b64)
+                            if (path != null) upsertMediaLocalPath(cj, mid, path, "image/webp", persisted?.sha256)
+                        }
+                        "VideoReady", "MediaSaved" -> {
+                            val cj = ev.optString("chat_jid")
+                            val mid = ev.optString("message_id")
+                            val rawPath = ev.optString("path")
+                            if (cj.isNotBlank() && mid.isNotBlank() && rawPath.isNotBlank()) {
+                                val persisted = if (appContext != null) {
+                                    val ext = rawPath.substringAfterLast('.', "")
+                                    val cat = MediaPersistenceManager.categoryForMimeOrExt(null, ext, cj == STATUS_BROADCAST_JID)
+                                    MediaPersistenceManager.adoptExistingFile(appContext, cat, cj, mid, rawPath)
+                                } else null
+                                upsertMediaLocalPath(cj, mid, persisted?.file?.absolutePath ?: rawPath, sha256 = persisted?.sha256)
+                                if (evType == "MediaSaved" && cj != STATUS_BROADCAST_JID) {
+                                    mediaNotifications += Triple("Download complete", "Attachment saved offline", cj)
+                                }
+                            }
+                        }
+                        "PhotoFetchFailed", "VideoFetchFailed", "VoiceFetchFailed", "StickerFetchFailed", "VideoPosterFetchFailed", "MediaDownloadFailed" -> {
+                            val cj = ev.optString("chat_jid")
+                            val mid = ev.optString("message_id")
+                            val msg = ev.optString("message", "Media could not be downloaded")
+                            if (cj.isNotBlank() && mid.isNotBlank()) {
+                                markMediaFailed(cj, mid, msg)
+                            }
                         }
                         "VideoPosterBytes" -> {
                             val chatJid = ev.optString("chat_jid")
                             val msgId = ev.optString("message_id")
                             val b64 = ev.optString("bytes")
-                            if (chatJid.isNotBlank() && msgId.isNotBlank() && b64.isNotBlank()) {
+                            if (chatJid == STATUS_BROADCAST_JID && msgId.isNotBlank() && b64.isNotBlank()) {
+                                val sIdx = statusesList.indexOfFirst { it.id == msgId }
+                                if (sIdx >= 0) {
+                                    val updated = statusesList[sIdx].copy(thumbnailB64 = b64)
+                                    statusesList[sIdx] = updated
+                                    dirtyStatuses += updated
+                                    statusesChanged = true
+                                }
+                            } else if (chatJid.isNotBlank() && msgId.isNotBlank() && b64.isNotBlank()) {
                                 val list = getMsgs(chatJid)
                                 val idx = list.indexOfFirst { it.id == msgId }
                                 if (idx >= 0) {
@@ -2728,14 +3075,6 @@ class WhatNextRepository(private val context: Context) {
                                     dirtyMsgChats.add(chatJid)
                                     dirtyMessages += list[idx]
                                 }
-                            }
-                        }
-                        "VideoReady", "MediaSaved" -> {
-                            val chatJid = ev.optString("chat_jid")
-                            val msgId = ev.optString("message_id")
-                            val path = ev.optString("path")
-                            if (chatJid.isNotBlank() && msgId.isNotBlank() && path.isNotBlank()) {
-                                upsertMediaLocalPath(chatJid, msgId, path)
                             }
                         }
                         "ReactionUpdate" -> {
@@ -3322,6 +3661,13 @@ class WhatNextRepository(private val context: Context) {
                             val existing = statusesList.firstOrNull { it.id == id }
                             val isPhoto = mediaKindStr.equals("Photo", true) || s.optString("photo_thumbnail").isNotBlank()
                             val isVideo = mediaKindStr.equals("Video", true) || s.optString("video_thumbnail").isNotBlank()
+                            val refJsonStr = if (refObj.length() > 0) refObj.toString() else existing?.mediaRefJson
+                            val thumbB64 = s.optString("photo_thumbnail").ifBlank { s.optString("video_thumbnail").ifBlank { existing?.thumbnailB64.orEmpty() } }.ifBlank { null }
+                            val initMediaState = when {
+                                !existing?.localPath.isNullOrBlank() -> MediaDownloadState.CACHED
+                                !thumbB64.isNullOrBlank() -> MediaDownloadState.PREVIEW_ONLY
+                                else -> existing?.mediaState ?: MediaDownloadState.NONE
+                            }
                             val post = StatusPost(
                                 id = id,
                                 authorJid = s.optString("author_jid"),
@@ -3338,7 +3684,10 @@ class WhatNextRepository(private val context: Context) {
                                     else -> null
                                 },
                                 backgroundArgb = if (s.isNull("background_argb")) existing?.backgroundArgb else s.optLong("background_argb"),
-                                thumbnailB64 = s.optString("photo_thumbnail").ifBlank { s.optString("video_thumbnail").ifBlank { existing?.thumbnailB64.orEmpty() } }.ifBlank { null },
+                                thumbnailB64 = thumbB64,
+                                mediaState = initMediaState,
+                                mediaRefJson = refJsonStr,
+                                mediaSha256 = existing?.mediaSha256,
                                 seen = existing?.seen ?: false,
                                 muted = existing?.muted ?: false,
                                 sourceKind = StatusSourceKind.CONNECTED_WHATSAPP,
@@ -3591,6 +3940,9 @@ class WhatNextRepository(private val context: Context) {
                 avatarRequests = avatarRequests,
                 resetAvatarRequests = resetAvatarRequests,
                 followUpCommands = followUpCommands,
+                resolvedStatusIds = resolvedStatusIds,
+                newIncomingMessages = newIncomingMessages,
+                mediaNotifications = mediaNotifications,
                 bugs = bugs,
                 toasts = toasts,
             )

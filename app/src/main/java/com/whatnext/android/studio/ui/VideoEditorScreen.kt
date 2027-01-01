@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.Build
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -46,6 +47,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.whatnext.android.notifications.PLifeNotificationManager
 import com.whatnext.android.status.StatusMediaManager
 import com.whatnext.android.studio.engine.*
 import com.whatnext.android.studio.model.*
@@ -119,13 +121,32 @@ fun VideoEditorScreen(
     var showStickerDialog by remember { mutableStateOf(false) }
     var showKeyframeDialog by remember { mutableStateOf(false) }
     var showProjectNameDialog by remember { mutableStateOf(false) }
+    var showLeaveConfirm by remember { mutableStateOf(false) }
+    var hasEdits by remember { mutableStateOf(false) }
 
     val selectedClip = project.clips.firstOrNull { it.id == selectedClipId }
     val totalDurationMs = project.totalDurationMs.coerceAtLeast(1000L)
 
     fun mutate(next: StudioProject) {
         history.push(project)
+        hasEdits = true
         project = next.copy(crashDirty = true, updatedAtMs = System.currentTimeMillis())
+    }
+
+    BackHandler {
+        when {
+            fullscreenPreview -> fullscreenPreview = false
+            showExportSheet && !isExporting -> showExportSheet = false
+            showTextDialog -> showTextDialog = false
+            showCaptionDialog -> showCaptionDialog = false
+            showStickerDialog -> showStickerDialog = false
+            showKeyframeDialog -> showKeyframeDialog = false
+            hasEdits || isExporting -> showLeaveConfirm = true
+            else -> {
+                onSaveProject(project.copy(crashDirty = false))
+                onBack()
+            }
+        }
     }
 
     // Autosave project every 2s after edits
@@ -304,8 +325,11 @@ fun VideoEditorScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            IconButton(onClick = { onSaveProject(project.copy(crashDirty = false)); onBack() }) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White)
+            IconButton(onClick = {
+                if (hasEdits || isExporting) showLeaveConfirm = true
+                else { onSaveProject(project.copy(crashDirty = false)); onBack() }
+            }) {
+                Icon(Icons.Filled.Close, contentDescription = "Close editor", tint = Color.White)
             }
             Text(
                 project.name,
@@ -1022,13 +1046,28 @@ fun VideoEditorScreen(
                     onProgress = { exportProgress = it },
                     onComplete = { rec ->
                         isExporting = false
+                        hasEdits = false
                         completedExport = rec
                         onExportRecorded(rec)
                         onSaveProject(project.copy(isDraft = false, crashDirty = false))
+                        PLifeNotificationManager.notifyExportResult(
+                            context,
+                            com.whatnext.android.data.AppSettingsStore(context).loadSettings(),
+                            "Status video exported",
+                            "${rec.width}x${rec.height} saved to Gallery",
+                            failed = false,
+                        )
                     },
                     onError = { msg ->
                         isExporting = false
                         exportError = msg
+                        PLifeNotificationManager.notifyExportResult(
+                            context,
+                            com.whatnext.android.data.AppSettingsStore(context).loadSettings(),
+                            "Export failed",
+                            msg,
+                            failed = true,
+                        )
                     },
                 )
             },
@@ -1195,6 +1234,32 @@ fun VideoEditorScreen(
                 }
             },
             dismissButton = { TextButton(onClick = { showProjectNameDialog = false }) { Text("Cancel") } },
+        )
+    }
+
+    if (showLeaveConfirm) {
+        AlertDialog(
+            onDismissRequest = { showLeaveConfirm = false },
+            containerColor = colors.popup,
+            title = { Text(if (isExporting) "Export in progress" else "Leave editor?", color = colors.textPrimary) },
+            text = {
+                Text(
+                    if (isExporting) "Leaving now will cancel the active export."
+                    else "Your draft is saved locally so you can continue editing later.",
+                    color = colors.textSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showLeaveConfirm = false }) { Text("Continue editing", color = colors.accent) }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showLeaveConfirm = false
+                    if (isExporting) renderPipeline.cancel()
+                    onSaveProject(project.copy(crashDirty = false))
+                    onBack()
+                }) { Text("Save & leave", color = colors.danger) }
+            },
         )
     }
 }
